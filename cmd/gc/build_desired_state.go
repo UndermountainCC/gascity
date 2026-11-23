@@ -313,6 +313,53 @@ func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Age
 // contending pools so stable template sort order does not always win.
 var poolSessionCreateFairShareCounter atomic.Uint64
 
+// poolSessionCreateDeferrals remembers which pools the create budget keeps
+// refusing. Every build advances poolSessionCreateFairShareCounter, including
+// builds that realize nothing, so the rotation alone does not guarantee that a
+// refused pool ever wins. The deferral count moves the pool ahead instead.
+var poolSessionCreateDeferrals = newPoolCreateDeferrals()
+
+// poolCreateDeferrals counts, per city and pool template, the consecutive
+// desired-state builds whose create budget refused the template a fresh
+// create. Legacy realization settles it once per pool and build
+// (recordPoolSessionCreateOutcome); the v2 allocator keeps its own fair seed.
+// A build that does not realize the pool (a filtered or preview build) leaves
+// its count unchanged. The counts live in memory only: a restarted controller
+// starts every pool even.
+type poolCreateDeferrals struct {
+	mu     sync.Mutex
+	byCity map[string]map[string]int
+}
+
+func newPoolCreateDeferrals() *poolCreateDeferrals {
+	return &poolCreateDeferrals{byCity: make(map[string]map[string]int)}
+}
+
+// deferred returns how many consecutive builds refused template a create.
+func (d *poolCreateDeferrals) deferred(city, template string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.byCity[city][template]
+}
+
+// settle records one build's realization of template: a refused build
+// extends the streak; any other outcome (a create planned, every request
+// reused or gated) ends it.
+func (d *poolCreateDeferrals) settle(city, template string, refused bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !refused {
+		delete(d.byCity[city], template)
+		return
+	}
+	templates := d.byCity[city]
+	if templates == nil {
+		templates = make(map[string]int)
+		d.byCity[city] = templates
+	}
+	templates[template]++
+}
+
 func (bp *agentBuildParams) configurePoolSessionCreateFairShare(states []PoolDesiredState) {
 	if bp == nil || bp.poolSessionCreateBudget == nil {
 		return
@@ -322,14 +369,17 @@ func (bp *agentBuildParams) configurePoolSessionCreateFairShare(states []PoolDes
 		demand := poolplan.Demand{Template: state.Template}
 		for _, request := range state.Requests {
 			// Requests with a session bead ID represent in-flight capacity and
-			// must not reserve fresh-create budget for this template.
-			if request.Tier != "new" || request.SessionBeadID != "" {
+			// must not reserve fresh-create budget for this template. A
+			// wake-known-identity request carries none: it plans a clean
+			// create just as a "new" request does.
+			if (request.Tier != "new" && request.Tier != "wake-known-identity") || request.SessionBeadID != "" {
 				continue
 			}
 			demand.FreshCreates++
 			demand.HasFloor = demand.HasFloor || request.FloorGuarantee
 		}
 		if demand.FreshCreates > 0 {
+			demand.Deferred = poolSessionCreateDeferrals.deferred(bp.cityPath, state.Template)
 			demands = append(demands, demand)
 		}
 	}
@@ -342,6 +392,17 @@ func (bp *agentBuildParams) tryClaimPoolSessionCreate(template string) bool {
 		return true
 	}
 	return bp.poolSessionCreateBudget.TryClaim(template)
+}
+
+// recordPoolSessionCreateOutcome feeds poolSessionCreateDeferrals once per
+// pool from legacy realization: refused reports that the budget refused one
+// of the pool's requests and none got a fresh create. Read-only and plan-only
+// builds record nothing, so a preview cannot move a pool's place in line.
+func (bp *agentBuildParams) recordPoolSessionCreateOutcome(template string, refused bool) {
+	if bp == nil || bp.poolSessionCreateBudget == nil || bp.readOnly || bp.planOnly {
+		return
+	}
+	poolSessionCreateDeferrals.settle(bp.cityPath, template, refused)
 }
 
 func (bp *agentBuildParams) releasePoolSessionCreate() {
@@ -4383,7 +4444,14 @@ type poolRealization struct {
 	items          []poolRealizeWorkItem // the current wave's items
 	deferred       []SessionRequest      // fresh creates the create budget deferred
 	failed         bool                  // a create of the last wave failed and returned its token
-	stats          poolRealizeStats
+	// planned reports that Phase A ran for the pool at least once this
+	// realization. createPlanned and createRefused accumulate over all of the
+	// pool's waves: some request got a fresh-create plan, and the create budget
+	// refused some request. They settle the pool's deferral streak once.
+	planned       bool
+	createPlanned bool
+	createRefused bool
+	stats         poolRealizeStats
 }
 
 func newPoolRealization(order int, cfgAgent *config.Agent, requests int) *poolRealization {
@@ -4525,6 +4593,12 @@ func realizePoolsDesiredSessionsAt(
 		for range pr.deferred {
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", pr.qualifiedName, errPoolSessionCreateBudgetExhausted) //nolint:errcheck
 		}
+		// Settle the deferral streak once per pool, after every refund
+		// follow-up wave: a pool the budget refused that got no fresh-create
+		// plan in any wave extends its streak.
+		if pr.planned {
+			bp.recordPoolSessionCreateOutcome(pr.template, pr.createRefused && !pr.createPlanned)
+		}
 		total.add(pr.stats)
 	}
 	return total
@@ -4545,6 +4619,7 @@ func planPoolRealization(
 ) {
 	cfgAgent, qualifiedName := pr.cfgAgent, pr.qualifiedName
 	segmentStart := bp.realizeNow()
+	pr.planned = true
 	items := make([]poolRealizeWorkItem, 0, len(requests))
 	for _, request := range requests {
 		// planItem runs the per-request selection and returns the work item;
@@ -4573,6 +4648,8 @@ func planPoolRealization(
 				item.request = unnamed
 				sessionInfo, slot, plan, err = pr.seatsElsewhere.selectOrPlan(prefer, unnamed, poolDecisionTime, pr.used, pr.usedSlots)
 			}
+			pr.createPlanned = pr.createPlanned || (err == nil && plan != nil)
+			pr.createRefused = pr.createRefused || errors.Is(err, errPoolSessionCreateBudgetExhausted)
 			if err != nil {
 				switch {
 				case errors.Is(err, errPoolSeatRunsElsewhere):
