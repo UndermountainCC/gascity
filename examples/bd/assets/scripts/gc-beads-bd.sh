@@ -4121,6 +4121,16 @@ run_bd_init_pinned() {
     if [ "$force_init" = "true" ]; then
         set -- "$@" --force
     fi
+    # bd init takes its Dolt user from --server-user alone: with the flag
+    # absent it connects as root, ignoring the BEADS_DOLT_SERVER_USER that
+    # run_bd_pinned exports, while it still reads the password from
+    # BEADS_DOLT_PASSWORD (beads v1.3.4 storage/dolt applyConfigDefaults). A
+    # non-root user's password then reaches a root login and the server
+    # refuses it with Error 1045. Root stays implicit: it is bd's own default,
+    # and passing it would persist dolt_server_user in every default scope.
+    if [ -n "$DOLT_USER" ] && [ "$DOLT_USER" != "root" ]; then
+        set -- "$@" --server-user "$DOLT_USER"
+    fi
     run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || {
             dump_bd_init_forensics "$dolt_database"
@@ -4154,7 +4164,12 @@ run_bd_init_pinned_over_verified_empty() {
     if [ -f "$metadata_path" ]; then
         mv -f "$metadata_path" "$stub_aside" || die "could not set aside metadata stub for $dir before a plain bd init over a verified-empty store"
     fi
-    if ! run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+    set -- init
+    # Same non-root --server-user rule as run_bd_init_pinned; see there.
+    if [ -n "$DOLT_USER" ] && [ "$DOLT_USER" != "root" ]; then
+        set -- "$@" --server-user "$DOLT_USER"
+    fi
+    if ! run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&-; then
         if [ -f "$stub_aside" ]; then
             mv -f "$stub_aside" "$metadata_path" || die "bd init failed for $dir, and could not restore the metadata stub set aside at $stub_aside; restore it manually before retrying"
