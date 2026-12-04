@@ -163,15 +163,19 @@ func (h *claimStallHarness) pass(template string) []string {
 
 // overdueSeat is a seat of the stalling template spawned for trigger that
 // wakes and then never claims: the demand pass after the claim deadline
-// counts it.
+// counts it. Then it leaves, its row closed drained (an idle or stale timer
+// retires a seat that never claims), so it stands for no demand after; a
+// test of a seat that stays builds it from spawn and wake.
 func (h *claimStallHarness) overdueSeat(trigger string) stallSeat {
 	h.t.Helper()
 	s := h.spawn(stallTemplate, trigger)
 	h.advance(30 * time.Second)
 	h.wake(s)
+	awake := h.now
 	h.pass(stallTemplate)
 	h.advance(claimStallDeadline)
 	h.pass(stallTemplate)
+	h.close(s, "drained", awake)
 	return s
 }
 
@@ -377,27 +381,28 @@ func TestClaimStallGuardCountsTheLaddersEscalation(t *testing.T) {
 
 // After the hold runs out one probe seat is admitted. A probe that fails
 // doubles the hold and alerts again in the same episode; seats already running
-// when the hold began neither lengthen it nor end it; a probe that claims ends
-// the episode, lifts the hold and records agent.claims_resumed.
+// when the hold began keep their own bead counted while they run, and neither
+// lengthen the hold nor end it; a probe that claims ends the episode, lifts the
+// hold and records agent.claims_resumed.
 func TestClaimStallGuardProbesAndResumes(t *testing.T) {
 	h := newClaimStallHarness(t)
 	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4"}
-	var old []stallSeat
 	for _, trigger := range []string{"step-1", "step-2", "step-3"} {
-		old = append(old, h.overdueSeat(trigger))
+		h.overdueSeat(trigger)
 	}
 	stuck := h.spawn(stallTemplate, "step-4")
 	h.advance(30 * time.Second)
 	h.wake(stuck)
+	stuckAwake := h.now
 	episode := stallPayload(t, h.stalls()[0]).Episode
 
 	h.advance(claimStallHoldBase - time.Minute)
-	if got := h.pass(stallTemplate); len(got) != 0 {
-		t.Fatalf("demand %v inside the hold", got)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-4"}) {
+		t.Fatalf("demand %v inside the hold, want only the running seat's own bead", got)
 	}
 	// A seat that was running when the hold began fails: it does not
 	// lengthen the hold.
-	h.close(old[0], "idle", old[0].created.Add(30*time.Second))
+	h.close(stuck, "idle", stuckAwake)
 	h.advance(time.Minute)
 	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-1"}) {
 		t.Fatalf("demand %v when the hold ran out, want one probe bead", got)
@@ -893,8 +898,9 @@ func TestClaimStallGuardAClaimDatedAheadAnswersNothingLater(t *testing.T) {
 // The probe's bead counts pass after pass until a seat created since the hold
 // ran out wakes: the v2 allocator writes the probe's row in one pass and
 // starts it only in a later one that still wants it. Once the probe is awake
-// its bead stops counting, so no second seat spawns while the claim deadline
-// measures it.
+// its bead counts as a standing seat's, once: no second probe bead is
+// admitted, so no second seat spawns while the claim deadline measures it,
+// and the awake probe is not retired for want of demand.
 func TestClaimStallGuardKeepsTheProbeAdmittedUntilItWakes(t *testing.T) {
 	h := newClaimStallHarness(t)
 	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4"}
@@ -916,8 +922,8 @@ func TestClaimStallGuardKeepsTheProbeAdmittedUntilItWakes(t *testing.T) {
 		t.Fatalf("demand %v while the probe's row waits to start, want its bead still counted", got)
 	}
 	h.wake(probe)
-	if got := h.pass(stallTemplate); len(got) != 0 {
-		t.Fatalf("demand %v with the probe awake, want none", got)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, probe1) {
+		t.Fatalf("demand %v with the probe awake, want its own bead alone", got)
 	}
 }
 
@@ -971,8 +977,120 @@ func TestClaimStallGuardAProbeCreatedInItsAdmissionSecondCounts(t *testing.T) {
 	probe.created = probe.created.Truncate(time.Second)
 	h.advance(30 * time.Second)
 	h.wake(probe)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-1"}) {
+		t.Fatalf("demand %v: the probe's row, stored to the second, was not taken for the probe (a second probe bead was admitted)", got)
+	}
+}
+
+// A hold stops new seats only: a seat of the held template that is running
+// keeps its own bead counted, so the reconciler does not retire it for want of
+// demand, while the rest of the work stays withheld. It stands until it
+// leaves: draining, asleep or closed, its bead is withheld too. A seat no
+// demand spawned stands for nothing.
+func TestClaimStallGuardKeepsAStandingSeat(t *testing.T) {
+	h := newClaimStallHarness(t)
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4", "step-5"}
+	for _, trigger := range []string{"step-1", "step-2", "step-3"} {
+		h.overdueSeat(trigger)
+	}
+	if len(h.stalls()) != 1 {
+		t.Fatalf("stalls = %d, want the template held", len(h.stalls()))
+	}
+	h.advance(time.Minute)
+	running := h.spawn(stallTemplate, "step-4")
 	if got := h.pass(stallTemplate); len(got) != 0 {
-		t.Fatalf("demand %v: the probe's row, stored to the second, was not taken for the probe", got)
+		t.Fatalf("demand %v with a seat still starting, want all withheld", got)
+	}
+	h.advance(30 * time.Second)
+	h.wake(running)
+	nobody := h.spawn(stallTemplate, "")
+	h.wake(nobody)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-4"}) {
+		t.Fatalf("demand %v with a seat running, want its own bead alone", got)
+	}
+	// Overdue, it fails, and still stands while it runs.
+	h.advance(claimStallDeadline)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-4"}) {
+		t.Fatalf("demand %v with the running seat overdue, want its own bead alone", got)
+	}
+	for _, state := range []string{"draining", "asleep"} {
+		h.seatEvent(events.BeadUpdated, running.id, running.template, running.created, map[string]string{
+			beadmeta.TriggerBeadIDMetadataKey: running.trigger, "state": state,
+		})
+		if got := h.pass(stallTemplate); len(got) != 0 {
+			t.Fatalf("demand %v with the seat %s, want all withheld", got, state)
+		}
+	}
+	h.wake(running)
+	h.close(running, "drained", running.created)
+	if got := h.pass(stallTemplate); len(got) != 0 {
+		t.Fatalf("demand %v with the seat closed, want all withheld", got)
+	}
+}
+
+// The incident's shape: the probe is awake and does not claim, fails at its
+// claim deadline (the hold doubles), and new work is slung to the template
+// while it runs. The probe keeps its own bead counted, and no more: the new
+// work spawns no seat, and the probe stays to be nudged with it. Its claim then
+// ends the stall, and all the work counts again.
+func TestClaimStallGuardKeepsTheFailedProbeForNewWork(t *testing.T) {
+	h := newClaimStallHarness(t)
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4"}
+	for _, trigger := range []string{"step-1", "step-2", "step-3"} {
+		h.overdueSeat(trigger)
+	}
+	h.advance(claimStallHoldBase)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-1"}) {
+		t.Fatalf("demand %v when the hold ran out, want one probe bead", got)
+	}
+	probe := h.spawn(stallTemplate, "step-1")
+	h.advance(15 * time.Second)
+	h.wake(probe)
+	h.advance(claimStallDeadline)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-1"}) {
+		t.Fatalf("demand %v at the probe's claim deadline, want its own bead alone", got)
+	}
+	if len(h.stalls()) != 2 {
+		t.Fatalf("stalls = %d, want the probe's failure alerted", len(h.stalls()))
+	}
+	h.advance(15 * time.Second)
+	h.demand[stallTemplate] = append([]string{"slung-1"}, h.demand[stallTemplate]...)
+	if got := h.pass(stallTemplate); !reflect.DeepEqual(got, []string{"step-1"}) {
+		t.Fatalf("demand %v with new work slung, want the probe's own bead alone", got)
+	}
+	h.advance(15 * time.Second)
+	h.claim(probe)
+	if resumed := h.ofType(events.AgentClaimsResumed); len(resumed) != 1 {
+		t.Fatalf("resumed %v, want the probe's claim to end the stall", resumed)
+	}
+	if got := h.pass(stallTemplate); len(got) != 5 {
+		t.Fatalf("demand %v after the claim, want it all counted again", got)
+	}
+}
+
+// claimStallKept keeps one bead for each standing seat, its own trigger when
+// that still waits (a seat whose trigger left keeps the first other bead),
+// then the probe's, in the demand's order and never more than it.
+func TestClaimStallKept(t *testing.T) {
+	ids := []string{"a", "b", "c", "d"}
+	seat := func(trigger string) *claimStallSeat { return &claimStallSeat{trigger: trigger} }
+	for _, tc := range []struct {
+		name     string
+		standing []*claimStallSeat
+		admit    int
+		want     []string
+	}{
+		{"nothing", nil, 0, nil},
+		{"a probe", nil, 1, []string{"a"}},
+		{"its own trigger", []*claimStallSeat{seat("c")}, 0, []string{"c"}},
+		{"and a probe", []*claimStallSeat{seat("c")}, 1, []string{"a", "c"}},
+		{"a trigger gone", []*claimStallSeat{seat("z")}, 0, []string{"a"}},
+		{"one trigger twice", []*claimStallSeat{seat("b"), seat("b")}, 0, []string{"a", "b"}},
+		{"capped", []*claimStallSeat{seat("a"), seat("b"), seat("c")}, 3, ids},
+	} {
+		if got := claimStallKept(ids, tc.standing, tc.admit); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: kept %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -1009,8 +1127,8 @@ func sessionBeadEvent(t *testing.T, typ string, b beads.Bead, at time.Time) even
 	return events.Event{Type: typ, Ts: at, Subject: b.ID, Payload: payload}
 }
 
-// openSessionBeads is store's open session beads of template.
-func openSessionBeads(t *testing.T, store beads.Store, template string) []beads.Bead {
+// openSessionBeads is store's open session beads of the "dog" template.
+func openSessionBeads(t *testing.T, store beads.Store) []beads.Bead {
 	t.Helper()
 	all, err := store.List(beads.ListQuery{AllowScan: true})
 	if err != nil {
@@ -1018,7 +1136,7 @@ func openSessionBeads(t *testing.T, store beads.Store, template string) []beads.
 	}
 	var out []beads.Bead
 	for _, b := range all {
-		if b.Type == sessionBeadType && b.Status != "closed" && b.Metadata["template"] == template {
+		if b.Type == sessionBeadType && b.Status != "closed" && b.Metadata["template"] == "dog" {
 			out = append(out, b)
 		}
 	}
@@ -1180,11 +1298,108 @@ func TestSimClaimStallProbeStarts(t *testing.T) {
 	s.noViolations(t)
 }
 
+// TestSimClaimStallKeepsTheAwakeProbe is gcs-yypw's incident through the v2
+// pass with the real effects: a held template's probe wakes and does not
+// claim. Past its post-create protection, past its claim deadline (it fails,
+// and the hold doubles) and through the doubled hold, the probe's row stays
+// desired: no drain, no kill, its runtime still up, so a nudge with routed
+// work still finds a live seat to claim it. The template's other waiting work
+// spawns no seat meanwhile: the hold stops new seats only.
+func TestSimClaimStallKeepsTheAwakeProbe(t *testing.T) {
+	demand := []string{"gc-r1", "gc-r2", "gc-r3"}
+	s := scripted(t, nil, routedDemandBead(demand[0]), routedDemandBead(demand[1]), routedDemandBead(demand[2]))
+	h := heldClaimStall(t, s.env.CityPath, s.cfg, "worker", demand, s.clk.Now)
+	journal := newSimStallJournal(t, s, h.guard, "worker")
+	admitted := func() []string { return intentKeys(s.p.out.record.Load().Admitted) }
+	settle := func() {
+		t.Helper()
+		s.settle()
+		journal.feed()
+	}
+
+	settle()
+	if got := admitted(); !slices.Equal(got, []string{"create:"}) {
+		t.Fatalf("admitted %v when the hold ran out, want the probe's create alone", got)
+	}
+	if len(journal.order) != 1 {
+		t.Fatalf("worker rows %v after the probe's create, want the probe alone", journal.order)
+	}
+	id := journal.order[0]
+	for passes := 0; !slices.ContainsFunc(s.sp.starts, func(st simStart) bool { return st.ID == id }); passes++ {
+		if passes == 4 {
+			t.Fatalf("the probe %s never started in %d passes; starts %+v", id, passes, s.sp.starts)
+		}
+		s.advance(time.Second)
+		settle()
+	}
+	row, err := s.legs[0].backing.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := row.Metadata["session_name"]
+	awake, err := time.Parse(time.RFC3339, row.Metadata["creation_complete_at"])
+	if err != nil || name == "" {
+		t.Fatalf("probe %s after its start: %v (%v), want its session name and wake", id, row.Metadata, err)
+	}
+	kills := len(s.sp.kills)
+
+	// stands checks, after a pass, that the probe is still a live, desired
+	// seat and that the pass spawned nothing.
+	stands := func(when string) {
+		t.Helper()
+		if got := admitted(); slices.Contains(got, "create:") {
+			t.Fatalf("admitted %v %s, want no create", got, when)
+		}
+		for _, k := range s.sp.kills[kills:] {
+			if k.Name == name {
+				t.Fatalf("the probe %s was killed %s: %+v", name, when, k)
+			}
+		}
+		b, err := s.legs[0].backing.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch state := b.Metadata["state"]; {
+		case b.Status == "closed", state == "draining", state == "drained", state == "asleep":
+			t.Fatalf("the probe %s is %s/%s %s (sleep_reason %q), want it awake", id, b.Status, state, when, b.Metadata["sleep_reason"])
+		}
+		s.sp.mu.Lock()
+		_, up := s.sp.rts[name]
+		s.sp.mu.Unlock()
+		if !up {
+			t.Fatalf("the probe's runtime %s is gone %s", name, when)
+		}
+		if len(journal.order) != 1 {
+			t.Fatalf("worker rows %v %s, want the probe alone", journal.order, when)
+		}
+	}
+
+	s.advance(postCreateProtectionTimeout + simPatrol)
+	settle()
+	stands("past its post-create protection")
+	s.advance(awake.Add(claimStallDeadline).Sub(s.clk.Now()))
+	settle()
+	if got := len(h.stalls()); got != 2 {
+		t.Fatalf("stalls = %d at the probe's claim deadline, want its failure alerted again", got)
+	}
+	stands("at its claim deadline")
+	for holdEnds := s.clk.Now().Add(claimStallHold(2)); ; {
+		s.advance(simPatrol)
+		if !s.clk.Now().Before(holdEnds) {
+			break
+		}
+		settle()
+		stands("inside the doubled hold")
+	}
+	s.noViolations(t)
+}
+
 // TestClaimStallLegacyPassKeepsTheProbeDesired runs a held template's probe
 // through the legacy desired-state build. The build that admits the probe
 // creates its row. Until the probe wakes, every later build still wants that
 // row, so a start the creating tick deferred still happens, and creates no
-// other; once it is awake, none does either.
+// other; once it is awake, none does either, and the probe stays desired past
+// its post-create protection.
 func TestClaimStallLegacyPassKeepsTheProbeDesired(t *testing.T) {
 	cityPath := t.TempDir()
 	cfg := &config.City{
@@ -1210,7 +1425,7 @@ func TestClaimStallLegacyPassKeepsTheProbeDesired(t *testing.T) {
 	}
 
 	ds := build()
-	rows := openSessionBeads(t, city, "dog")
+	rows := openSessionBeads(t, city)
 	if len(rows) != 1 {
 		t.Fatalf("dog rows %v after the build that admitted the probe, want one", rows)
 	}
@@ -1222,7 +1437,7 @@ func TestClaimStallLegacyPassKeepsTheProbeDesired(t *testing.T) {
 	h.guard.observe(sessionBeadEvent(t, events.BeadCreated, probe, time.Now()))
 
 	ds = build()
-	if rows := openSessionBeads(t, city, "dog"); len(rows) != 1 {
+	if rows := openSessionBeads(t, city); len(rows) != 1 {
 		t.Fatalf("dog rows %v while the probe waits to start, want the probe alone", rows)
 	}
 	if _, ok := ds.State[name]; !ok {
@@ -1241,10 +1456,25 @@ func TestClaimStallLegacyPassKeepsTheProbeDesired(t *testing.T) {
 	}
 	h.guard.observe(sessionBeadEvent(t, events.BeadUpdated, woke, time.Now()))
 	ds = build()
-	if rows := openSessionBeads(t, city, "dog"); len(rows) != 1 {
+	if rows := openSessionBeads(t, city); len(rows) != 1 {
 		t.Fatalf("dog rows %v with the probe awake, want the probe alone", rows)
 	}
 	if _, ok := ds.State[name]; !ok {
 		t.Fatalf("desired %v with the probe awake, want the probe %s", desiredNames(ds), name)
+	}
+
+	// Past its post-create protection only demand keeps the awake probe in
+	// the desired set: the hold must not take it away (gcs-yypw), and must
+	// not spawn another seat either.
+	woke.Metadata["creation_complete_at"] = time.Now().Add(-postCreateProtectionTimeout - 30*time.Second).UTC().Format(time.RFC3339)
+	if err := city.SetMetadataBatch(probe.ID, map[string]string{"creation_complete_at": woke.Metadata["creation_complete_at"]}); err != nil {
+		t.Fatal(err)
+	}
+	ds = build()
+	if rows := openSessionBeads(t, city); len(rows) != 1 {
+		t.Fatalf("dog rows %v with the probe awake past its protection, want the probe alone", rows)
+	}
+	if _, ok := ds.State[name]; !ok || len(ds.State) != 1 {
+		t.Fatalf("desired %v with the probe awake past its protection, want the probe %s alone", desiredNames(ds), name)
 	}
 }
