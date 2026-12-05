@@ -36,7 +36,7 @@ func AuthScopeRoot(cityRoot, scopeRoot string, target contract.DoltConnectionTar
 func Resolve(scopeRoot, fallbackUser, host string, port int) Resolved {
 	overridePath := strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE"))
 	return Resolved{
-		User:                    resolveUser(fallbackUser),
+		User:                    ResolveUser(fallbackUser),
 		Password:                resolvePassword(scopeRoot, host, port, overridePath),
 		CredentialsFileOverride: overridePath,
 	}
@@ -75,13 +75,16 @@ func resolveFromEnv(scopeRoot, fallbackUser string, env map[string]string, ambie
 	}
 	envPass := strings.TrimSpace(env["BEADS_DOLT_PASSWORD"])
 	return Resolved{
-		User:                    resolveUser(fallbackUser),
+		User:                    ResolveUser(fallbackUser),
 		Password:                resolvePasswordWithEnv(envPass, scopeRoot, host, port, overridePath, allowAmbientBeadsPassword),
 		CredentialsFileOverride: overridePath,
 	}
 }
 
-func resolveUser(fallbackUser string) string {
+// ResolveUser returns the Dolt user a GC-resolved connection logs in as:
+// GC_DOLT_USER when it is set, else fallbackUser (a scope's configured
+// dolt.user). An empty result leaves the caller's own default in force.
+func ResolveUser(fallbackUser string) string {
 	if user := strings.TrimSpace(os.Getenv("GC_DOLT_USER")); user != "" {
 		return user
 	}

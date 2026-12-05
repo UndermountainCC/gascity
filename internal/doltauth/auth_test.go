@@ -51,6 +51,26 @@ func TestResolvePrefersProcessOverrides(t *testing.T) {
 	}
 }
 
+func TestResolveUserPrefersGCDoltUserOverFallback(t *testing.T) {
+	cases := []struct {
+		name, env, fallback, want string
+	}{
+		{name: "env over fallback", env: "pilot", fallback: "agent", want: "pilot"},
+		{name: "env without fallback", env: "pilot", want: "pilot"},
+		{name: "fallback without env", fallback: " agent ", want: "agent"},
+		{name: "neither", want: ""},
+		{name: "blank env", env: "  ", fallback: "agent", want: "agent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_DOLT_USER", tc.env)
+			if got := ResolveUser(tc.fallback); got != tc.want {
+				t.Fatalf("ResolveUser(%q) with GC_DOLT_USER=%q = %q, want %q", tc.fallback, tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveUsesStoreLocalPasswordBeforeCredentialsFile(t *testing.T) {
 	scopeRoot := t.TempDir()
 	writeStorePassword(t, scopeRoot, "store-secret")
