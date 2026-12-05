@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/rollout"
 )
@@ -107,12 +108,7 @@ func withScopeDoltConn(cityPath, scope string, fn func(ctx context.Context, conn
 		return false, nil
 	}
 	// Pooled handle owned by internal/doltpool; do not Close.
-	var db *sql.DB
-	if target.Socket != "" {
-		db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
-	} else {
-		db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
-	}
+	db, err := openScopeDoltProbeDB(target)
 	if err != nil {
 		return false, err
 	}
@@ -131,6 +127,20 @@ func withScopeDoltConn(cityPath, scope string, fn func(ctx context.Context, conn
 		return false, err
 	}
 	return true, nil
+}
+
+// openScopeDoltProbeDB opens the pooled handle a direct SQL probe reads a
+// scope's database through. The probe logs in as the user the scope's native
+// open does (doltauth.ResolveUser: GC_DOLT_USER over the scope's dolt.user),
+// with the password managedDoltOpen* sends (GC_DOLT_PASSWORD). A scope whose
+// config.yaml names no user, such as a k8s agent pod's, whose identity is its
+// GC_DOLT_USER, would otherwise be probed as root with that user's password.
+func openScopeDoltProbeDB(target contract.DoltConnectionTarget) (*sql.DB, error) {
+	user := doltauth.ResolveUser(target.User)
+	if target.Socket != "" {
+		return managedDoltOpenDatabaseSocket(target.Socket, user, target.Database)
+	}
+	return managedDoltOpenDatabase(target.Host, target.Port, user, target.Database)
 }
 
 // preflightSchemaCursorsFromReport maps a raw proxyendpoint.CursorReport onto
@@ -231,8 +241,9 @@ func warnAllowSchemaBehindMigrateUnresolved(cityPath string, err error) {
 }
 
 // preflightIdentityDeferredReader reports whether a scope resolves to an
-// external Dolt endpoint (e.g. a hosted beads-gateway). The direct root/plaintext
-// project_id probe cannot authenticate such endpoints, so when it comes back
+// external Dolt endpoint (e.g. a hosted beads-gateway). The direct plaintext
+// project_id probe (openScopeDoltProbeDB) has no credential command and cannot
+// authenticate such endpoints, so when it comes back
 // unconfirmed the identity check defers to beadslib's native-open verification
 // (which authenticates via the credential command and refuses to connect on a
 // _project_id mismatch) instead of degrading the scope off the native store.
@@ -258,12 +269,7 @@ func preflightDatabaseProjectIDReader(cityPath string) func(scope string) (strin
 			return "", false, nil
 		}
 		// Pooled handle owned by internal/doltpool; do not Close.
-		var db *sql.DB
-		if target.Socket != "" {
-			db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
-		} else {
-			db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
-		}
+		db, err := openScopeDoltProbeDB(target)
 		if err != nil {
 			return "", false, err
 		}
