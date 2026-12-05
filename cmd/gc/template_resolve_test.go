@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -290,5 +291,90 @@ func TestBuildT3BridgeStartupEnvelopeOnlyForT3Provider(t *testing.T) {
 	t3.EffectiveSessionProvider = "t3bridge"
 	if got := buildT3BridgeStartupEnvelope(t3, "prompt"); len(got) == 0 {
 		t.Fatal("buildT3BridgeStartupEnvelope(t3) = empty, want envelope")
+	}
+}
+
+// A session that can land in a Kubernetes pod must carry its selected store
+// scope, or the pod bootstrap (initBeadsInPod) stops with "missing projected
+// GC_BEADS_PREFIX" (gcs-jmf7). Sessions on other providers keep their env.
+func TestResolveTemplateProjectsK8sPodStoreScope(t *testing.T) {
+	t.Setenv("GC_SESSION", "")
+	t.Setenv("GC_STORE_ROOT", "")
+	t.Setenv("GC_BEADS_PREFIX", "")
+	cityPath := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, ".beads", "config.yaml"), []byte("issue_prefix: k8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rigPath := filepath.Join(cityPath, "repos", "frontend")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Provider: "test"},
+		Providers: map[string]config.ProviderSpec{"test": {Command: "echo", PromptMode: "none"}},
+		Rigs:      []config.Rig{{Name: "frontend", Path: rigPath, Prefix: "fe"}},
+	}
+	params := func(sessionProvider string) *agentBuildParams {
+		return &agentBuildParams{
+			city: cfg, cityName: "city", cityPath: cityPath, workspace: &cfg.Workspace,
+			providers: cfg.Providers, lookPath: func(string) (string, error) { return "/bin/echo", nil },
+			fs: fsys.OSFS{}, rigs: cfg.Rigs, beaconTime: time.Unix(0, 0),
+			beadNames: make(map[string]string), stderr: io.Discard, sessionProvider: sessionProvider,
+		}
+	}
+	resolve := func(t *testing.T, sessionProvider string, agent *config.Agent) map[string]string {
+		t.Helper()
+		tp, err := resolveTemplate(params(sessionProvider), agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate: %v", err)
+		}
+		return tp.Env
+	}
+
+	for _, tc := range []struct {
+		name            string
+		sessionProvider string
+		gcSession       string
+		agent           *config.Agent
+		wantRoot        string
+		wantPrefix      string
+	}{
+		{name: "k8s city agent", sessionProvider: "k8s", agent: &config.Agent{Name: "pilot", Scope: "city", Provider: "test"}, wantRoot: cityPath, wantPrefix: "k8"},
+		{name: "k8s rig agent", sessionProvider: "k8s", agent: &config.Agent{Name: "worker", Dir: "frontend", Provider: "test"}, wantRoot: rigPath, wantPrefix: "fe"},
+		{name: "hybrid city agent", sessionProvider: "hybrid", agent: &config.Agent{Name: "pilot", Scope: "city", Provider: "test"}, wantRoot: cityPath, wantPrefix: "k8"},
+		{name: "GC_SESSION selects k8s", sessionProvider: "", gcSession: "k8s", agent: &config.Agent{Name: "pilot", Scope: "city", Provider: "test"}, wantRoot: cityPath, wantPrefix: "k8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_SESSION", tc.gcSession)
+			env := resolve(t, tc.sessionProvider, tc.agent)
+			if got := env["GC_BEADS_PREFIX"]; got != tc.wantPrefix {
+				t.Errorf("GC_BEADS_PREFIX = %q, want %q", got, tc.wantPrefix)
+			}
+			if got := env["GC_STORE_ROOT"]; got != tc.wantRoot {
+				t.Errorf("GC_STORE_ROOT = %q, want %q", got, tc.wantRoot)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name            string
+		sessionProvider string
+		agent           *config.Agent
+	}{
+		{name: "tmux city agent", sessionProvider: "tmux", agent: &config.Agent{Name: "pilot", Scope: "city", Provider: "test"}},
+		{name: "default provider rig agent", sessionProvider: "", agent: &config.Agent{Name: "worker", Dir: "frontend", Provider: "test"}},
+		{name: "override leaves k8s city", sessionProvider: "k8s", agent: &config.Agent{Name: "pilot", Scope: "city", Provider: "test", Session: "tmux"}},
+	} {
+		t.Run("unchanged/"+tc.name, func(t *testing.T) {
+			env := resolve(t, tc.sessionProvider, tc.agent)
+			for _, key := range []string{"GC_BEADS_PREFIX", "GC_STORE_ROOT"} {
+				if value, ok := env[key]; ok {
+					t.Errorf("%s = %q is projected into a session that cannot land in a pod", key, value)
+				}
+			}
+		})
 	}
 }

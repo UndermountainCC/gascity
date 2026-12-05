@@ -399,6 +399,17 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		agentEnv["BEADS_DIR"] = filepath.Join(rigRoot, ".beads")
 		agentEnv["GC_BEADS_SCOPE_ROOT"] = rigRoot
 	}
+	// A session that can land in a Kubernetes pod carries its selected store
+	// scope: the pod bootstrap (initBeadsInPod) reads the scope's issue prefix
+	// and root from the session env. Other providers keep their env unchanged.
+	if sessionCanLandInK8sPod(cfgAgent.Session, p.sessionProvider) {
+		storeRoot := p.cityPath
+		if rigName != "" {
+			storeRoot = rigRoot
+		}
+		agentEnv["GC_STORE_ROOT"] = storeRoot
+		agentEnv["GC_BEADS_PREFIX"] = issuePrefixForScope(storeRoot, p.cityPath, p.city)
+	}
 	// An agent's own env BEADS_DIR replaces the generated value. Every bd gc
 	// routes to a store (gc bd, the stores gc opens) pins BEADS_DIR to that
 	// store; any other bd in the session inherits this value, including raw
@@ -1105,3 +1116,20 @@ func prependStartupPromptToNudge(prompt, nudge string) string {
 }
 
 const startupPromptNudgeSeparator = "\n\n---\n\n"
+
+// sessionCanLandInK8sPod reports whether a session started with the agent's
+// session override and the city's session provider can run in a Kubernetes
+// pod. An agent without its own override follows GC_SESSION when it selects
+// a pod provider.
+func sessionCanLandInK8sPod(sessionOverride, citySessionProvider string) bool {
+	if sessionProviderUsesK8sPods(effectiveSessionProvider(sessionOverride, citySessionProvider)) {
+		return true
+	}
+	return strings.TrimSpace(sessionOverride) == "" && sessionProviderUsesK8sPods(strings.TrimSpace(os.Getenv("GC_SESSION")))
+}
+
+// sessionProviderUsesK8sPods reports whether provider starts sessions in
+// Kubernetes pods; hybrid's remote leg is k8s.
+func sessionProviderUsesK8sPods(provider string) bool {
+	return provider == "k8s" || provider == "hybrid"
+}
