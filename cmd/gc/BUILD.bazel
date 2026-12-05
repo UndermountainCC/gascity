@@ -1891,6 +1891,7 @@ go_test(
         "gc_beads_bd_health_data_read_test.go",
         "gc_beads_bd_health_database_test.go",
         "gc_beads_bd_identity_test.go",
+        "gc_beads_bd_init_project_identity_test.go",
         "gc_beads_bd_init_server_user_test.go",
         "gc_beads_bd_journal_recovery_test.go",
         "gc_beads_bd_lint_test.go",
