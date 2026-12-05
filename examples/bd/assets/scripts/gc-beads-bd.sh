@@ -4284,8 +4284,16 @@ run_bd_init_pinned_over_verified_empty() {
     local host="$4"
     local metadata_path="$dir/.beads/metadata.json"
     local stub_aside="$metadata_path.gc-init-stub"
+    local stub_project_id="" preinit_project_id_rows=""
     if [ -f "$metadata_path" ]; then
+        stub_project_id=$(read_metadata_string_field "$metadata_path" project_id)
         mv -f "$metadata_path" "$stub_aside" || die "could not set aside metadata stub for $dir before a plain bd init over a verified-empty store"
+    fi
+    # Whether the database already carried a _project_id decides, after the
+    # init, whose id bd recorded; see keep_stub_project_id_over_init_minted.
+    # It has to be read before bd init writes one.
+    if [ -n "$stub_project_id" ]; then
+        preinit_project_id_rows=$(bd_runtime_project_id_row_count "$dolt_database") || preinit_project_id_rows=""
     fi
     set -- init
     # Same non-root --server-user rule as run_bd_init_pinned; see there.
@@ -4301,6 +4309,121 @@ run_bd_init_pinned_over_verified_empty() {
         die "bd init failed for $dir"
     fi
     rm -f "$stub_aside"
+    if [ -n "$stub_project_id" ]; then
+        keep_stub_project_id_over_init_minted "$dir" "$dolt_database" "$stub_project_id" "$preinit_project_id_rows"
+    fi
+}
+
+# valid_project_id_literal accepts the project ids this script splices into
+# SQL and sed: bd's minted UUIDs, gc's own ids (gc-local-<hex>, a
+# --dolt-database-derived name) and anything else made only of letters,
+# digits and . _ : -. An id outside that set is left alone, never quoted.
+valid_project_id_literal() {
+    case "$1" in
+        "") return 1 ;;
+        *[!a-zA-Z0-9._:-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# tabular_int_cell prints the last single-integer cell of dolt's default
+# tabular `sql -q` output (a "| 3 |" row) read from stdin, or nothing.
+tabular_int_cell() {
+    grep -E '^\| *[0-9]+ *\|$' | tail -1 | tr -d '| '
+}
+
+# bd_runtime_project_id_row_count prints how many _project_id rows database $1
+# holds: 0 when it has no metadata table at all. It returns 1, printing
+# nothing, when either query fails or answers with something unparseable, so a
+# caller can tell "no identity" from "could not tell". It goes through
+# server_sql, so it connects the way every other runtime-config write does.
+bd_runtime_project_id_row_count() {
+    local db="$1"
+    local output count
+    [ -n "$db" ] || return 1
+    valid_sql_name "$db" || return 1
+    output=$(server_sql "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '$db' AND table_name = 'metadata'" 2>/dev/null) || return 1
+    count=$(printf '%s\n' "$output" | tabular_int_cell)
+    case "$count" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$count" -eq 0 ]; then
+        echo 0
+        return 0
+    fi
+    output=$(server_sql "SELECT COUNT(*) AS cnt FROM \`$db\`.metadata WHERE \`key\` = '_project_id'" 2>/dev/null) || return 1
+    count=$(printf '%s\n' "$output" | tabular_int_cell)
+    case "$count" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    echo "$count"
+}
+
+# keep_stub_project_id_over_init_minted gives a plain bd init over a
+# verified-empty store the project identity a forced init would have kept.
+#
+# `bd init --force` keeps the project_id of the metadata.json it finds (beads
+# v1.3.4 cmd/bd/init.go resolveInitProjectID: a non-gateway init keeps a
+# non-empty local id), and bd has no flag or env to name one. The plain init
+# run_bd_init_pinned_over_verified_empty runs instead sets that metadata.json
+# aside first, so bd sees no local id and, over a database that carries no
+# _project_id either, mints a fresh UUID into metadata.json and the database's
+# metadata._project_id. On a scope gc init pre-seeded with an identity (the
+# external --dolt-host path writes .beads/identity.toml and stamps the same id
+# into the metadata.json stub) the minted UUID then disagrees with the
+# git-tracked identity, and ensure_project_identity refuses the scope with
+# PROJECT IDENTITY MISMATCH on the very first start.
+#
+# The minted id is replaced only when it is provably this init's own: the
+# database had no _project_id row before the init ($4 is "0"), and the row bd
+# left still holds the id bd wrote to metadata.json, which the compare-and-swap
+# UPDATE checks in the same statement. A database that already carried an id,
+# or one whose identity could not be read, keeps whatever bd recorded, so the
+# mismatch guard still refuses a store that belongs to another project. The
+# database row moves first: if anything after it fails, the canonical id is
+# already in the database, and ensure_project_identity repairs metadata.json
+# from the identity file instead of refusing.
+keep_stub_project_id_over_init_minted() {
+    local dir="$1" db="$2" stub_id="$3" preinit_rows="$4"
+    local metadata_path="$dir/.beads/metadata.json" minted minted_re output changed tmp
+    minted=$(read_metadata_string_field "$metadata_path" project_id)
+    if [ -z "$minted" ] || [ "$minted" = "$stub_id" ]; then
+        return 0
+    fi
+    if [ "$preinit_rows" != "0" ]; then
+        # bd adopted an id the database already carried, or the pre-init read
+        # did not answer: either way the id is not this init's to replace.
+        return 0
+    fi
+    valid_sql_name "$db" || return 0
+    if ! valid_project_id_literal "$stub_id" || ! valid_project_id_literal "$minted"; then
+        echo "warning: not restoring project identity '$stub_id' over the id bd init minted for '$db' ('$minted'): one of them has characters this script will not quote" >&2
+        return 0
+    fi
+    # One attempt, not server_sql_retry: that wrapper discards a successful
+    # query's output, and the row count it prints is the answer here.
+    output=$(server_sql "USE \`$db\`; UPDATE metadata SET value = '$stub_id' WHERE \`key\` = '_project_id' AND value = '$minted'; SELECT ROW_COUNT() AS changed" 2>&1) || {
+        echo "warning: could not restore project identity '$stub_id' over the id bd init minted for '$db': $output" >&2
+        return 0
+    }
+    changed=$(printf '%s\n' "$output" | tabular_int_cell)
+    if [ "$changed" != "1" ]; then
+        echo "warning: database '$db' no longer holds the project id bd init minted ('$minted'); leaving its identity for ensure_project_identity to check" >&2
+        return 0
+    fi
+    commit_bd_runtime_config "$db" "project identity" metadata
+    # Rewrite metadata.json through a copy that keeps bd's file mode.
+    minted_re=$(printf '%s' "$minted" | sed 's/\./\\./g')
+    tmp="$metadata_path.tmp.$$"
+    if cp -p "$metadata_path" "$tmp" &&
+        sed "s/\"project_id\"\([[:space:]]*\):\([[:space:]]*\)\"$minted_re\"/\"project_id\"\1:\2\"$stub_id\"/" "$metadata_path" > "$tmp" &&
+        [ "$(read_metadata_string_field "$tmp" project_id)" = "$stub_id" ] &&
+        mv -f "$tmp" "$metadata_path"; then
+        :
+    else
+        rm -f "$tmp"
+        echo "warning: restored project identity '$stub_id' in database '$db' but could not rewrite $metadata_path; ensure_project_identity repairs it from the identity file" >&2
+    fi
 }
 
 # require_proxied_idle_timeout dies unless gc projected the idle timeout it
