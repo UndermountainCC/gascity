@@ -32,14 +32,24 @@ import (
 
 // Compile-time interface checks.
 var (
-	_ runtime.Provider                  = (*Provider)(nil)
-	_ runtime.ExecProvider              = (*Provider)(nil)
-	_ runtime.LivenessObserverWithError = (*Provider)(nil)
+	_ runtime.Provider                    = (*Provider)(nil)
+	_ runtime.ExecProvider                = (*Provider)(nil)
+	_ runtime.LivenessObserverWithError   = (*Provider)(nil)
+	_ runtime.AttachmentObserverWithError = (*Provider)(nil)
 )
 
 // livenessObservationTimeout bounds the Kubernetes API and pod-exec reads
-// used by ObserveLivenessWithError and identity metadata reads.
+// used by ObserveLivenessWithError, IsRunning, IsAttached(WithError),
+// ProcessAlive, the activity read, and identity metadata reads. A pod exec
+// through a remote API server costs seconds; unbounded, one that never
+// answers holds its caller (and any lock the caller holds) for good.
 const livenessObservationTimeout = 10 * time.Second
+
+// observationContext returns a context bounded by livenessObservationTimeout
+// for one observation read.
+func observationContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), livenessObservationTimeout)
+}
 
 // interruptTimeout bounds Interrupt: the pod lookup plus the in-pod tmux
 // send-keys exec. An exec from a host whose API server is far from the pod's
@@ -681,9 +691,13 @@ func (p *Provider) interruptWithin(name string, timeout time.Duration) error {
 	}
 }
 
-// IsRunning reports whether the session has a running pod with a live tmux session.
+// IsRunning reports whether the session has a running pod with a live tmux
+// session. It answers false when that cannot be told within
+// livenessObservationTimeout; [Provider.ObserveLivenessWithError] keeps the
+// difference.
 func (p *Provider) IsRunning(name string) bool {
-	ctx := context.Background()
+	ctx, cancel := observationContext()
+	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
 	if err != nil {
 		return false
@@ -741,19 +755,47 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 }
 
 // IsAttached reports whether a user terminal is connected to the tmux
-// session inside the pod.
+// session inside the pod (false when that cannot be told; see
+// [Provider.IsAttachedWithError]).
 func (p *Provider) IsAttached(name string) bool {
-	ctx := context.Background()
+	attached, err := p.IsAttachedWithError(name)
+	return err == nil && attached
+}
+
+// IsAttachedWithError implements [runtime.AttachmentObserverWithError]: one or
+// more clients is attached to the in-pod tmux session, none is, the session
+// is gone (no running pod, or tmux has no such session: an error wrapping
+// runtime.ErrSessionNotFound), or the probe could not answer within
+// livenessObservationTimeout (an error wrapping runtime.ErrRuntimeUnavailable).
+func (p *Provider) IsAttachedWithError(name string) (bool, error) {
+	ctx, cancel := observationContext()
+	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
 	if err != nil {
-		return false
+		if errors.Is(err, runtime.ErrSessionNotFound) {
+			return false, fmt.Errorf("k8s is-attached: %w", err)
+		}
+		return false, fmt.Errorf("k8s is-attached %q: listing pods: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}
 	output, err := p.ops.execInPod(ctx, podName, AgentContainer,
 		[]string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"}, nil)
 	if err != nil {
-		return false
+		var exitErr execerr.ExitError
+		if errors.As(err, &exitErr) && exitErr.Exited() {
+			return false, fmt.Errorf("k8s is-attached %q: %w: tmux: %w", name, runtime.ErrSessionNotFound, err)
+		}
+		return false, fmt.Errorf("k8s is-attached %q: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}
-	return strings.TrimSpace(output) == "1"
+	count := strings.TrimSpace(output)
+	if count == "" {
+		// tmux answers a missing target with an empty line on some versions.
+		return false, fmt.Errorf("%w: k8s session %q: tmux reported no session", runtime.ErrSessionNotFound, name)
+	}
+	clients, perr := strconv.Atoi(count)
+	if perr != nil {
+		return false, fmt.Errorf("%w: k8s session %q: unexpected #{session_attached} %q", runtime.ErrRuntimeUnavailable, name, count)
+	}
+	return clients > 0, nil
 }
 
 // Attach shells out to kubectl exec -it for full TTY passthrough.
@@ -783,7 +825,8 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	if len(processNames) == 0 {
 		return true
 	}
-	ctx := context.Background()
+	ctx, cancel := observationContext()
+	defer cancel()
 	label := SanitizeLabel(name)
 
 	pods, err := p.ops.listPods(ctx, "gc-session="+label, "")
@@ -1042,19 +1085,48 @@ func (p *Provider) ListRunningShared() bool { return true }
 // #{window_activity} of the session's windows, less the keystroke echo of
 // gc's own nudges and keys (see [Provider.poke]). #{session_activity} is
 // pinned at creation/attach time for a detached session and does not advance
-// when the agent prints output.
+// when the agent prints output. A pod list or exec that fails, or does not
+// answer within livenessObservationTimeout, is an error wrapping
+// runtime.ErrRuntimeUnavailable, not a zero time.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	return p.pokes.Discount(name, p.rawActivity(context.Background(), name), p.clock()), nil
+	activity, err := p.readActivity(context.Background(), name)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return p.pokes.Discount(name, activity, p.clock()), nil
 }
 
 // rawActivity reads the session's raw activity clock, the newest
-// #{window_activity} of the in-pod tmux session's windows (zero if unknown).
+// #{window_activity} of the in-pod tmux session's windows (zero if unknown
+// or unreadable).
 func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
-	activity, err := runtime.ReadTmuxWindowActivity(ctx, p, name, tmuxSession)
-	if err != nil {
-		return time.Time{}
-	}
+	activity, _ := p.readActivity(ctx, name)
 	return activity
+}
+
+// readActivity reads the session's raw activity clock within
+// livenessObservationTimeout of ctx. An unknown clock (no running pod, no
+// tmux session, an unparseable answer) is zero with a nil error; a pod list
+// or exec transport failure, the bound included, is an error wrapping
+// runtime.ErrRuntimeUnavailable.
+func (p *Provider) readActivity(ctx context.Context, name string) (time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
+	defer cancel()
+	out, code, err := p.Exec(ctx, name, []string{"tmux", "list-windows", "-t", tmuxSession, "-F", "#{window_activity}"})
+	if err != nil {
+		if errors.Is(err, runtime.ErrSessionNotFound) {
+			return time.Time{}, nil
+		}
+		return time.Time{}, fmt.Errorf("k8s activity %q: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
+	}
+	if code != 0 {
+		return time.Time{}, nil
+	}
+	secs, err := runtime.LatestTmuxWindowActivity(string(out))
+	if err != nil {
+		return time.Time{}, nil
+	}
+	return time.Unix(secs, 0), nil
 }
 
 // ClearScrollback clears the tmux scrollback buffer (best-effort).
