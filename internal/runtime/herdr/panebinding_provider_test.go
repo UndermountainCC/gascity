@@ -370,7 +370,9 @@ func setState(t *testing.T, state, flag string) {
 // listenHerdrSocket plants a live unix listener at the session's socket path so
 // ConfigureServer's serverAlive dial succeeds without launching a real server.
 // On Windows it serves the named pipe herdr would serve that path on instead,
-// which needs no directory, so none is made or removed there.
+// which needs no directory, so none is made or removed there. The listener
+// answers the pane-creating requests a secret-bearing env sends over the
+// socket by bridging them to the fake CLI (bridgeToFakeCLI).
 // Must resolve the path through p.c.socketPath() itself, not a hand-rolled
 // reconstruction — a second copy of that logic silently drifts from the real
 // one (ga-nqlb8q: it did, once socketPath() started honoring XDG_CONFIG_HOME).
@@ -382,7 +384,7 @@ func listenHerdrSocket(t *testing.T, p *Provider) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		acceptAndClose(l)
+		serveCreates(p.c, l, bridgeToFakeCLI(p.c))
 		t.Cleanup(func() { _ = l.Close() })
 		return
 	}
@@ -393,6 +395,7 @@ func listenHerdrSocket(t *testing.T, p *Provider) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	serveCreates(p.c, l, bridgeToFakeCLI(p.c))
 	t.Cleanup(func() {
 		_ = l.Close()
 		_ = os.RemoveAll(filepath.Dir(sock))
