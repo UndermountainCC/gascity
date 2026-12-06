@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -696,54 +697,56 @@ func TestInterruptExecFailureStaysBestEffort(t *testing.T) {
 }
 
 // blockingInterruptProvider returns a provider whose in-pod exec blocks, the
-// way a wedged pod exec does, until the test ends. The fake exec ignores its
-// context, so only Interrupt's own bound can end the wait.
-func blockingInterruptProvider(t *testing.T) *Provider {
-	t.Helper()
+// way a wedged pod exec does, until release is closed. The fake exec ignores
+// its context, so only Interrupt's own bound can end the wait.
+func blockingInterruptProvider() (*Provider, chan struct{}) {
 	fake := newFakeK8sOps()
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
 	fake.execFunc = func(string, []string) (string, error) {
 		<-release
 		return "", nil
 	}
 	p := newProviderWithOps(fake)
 	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
-	return p
+	return p, release
+}
+
+// assertInterruptTimesOut runs interrupt against a blocked exec under a
+// synctest bubble, so the bound passes on the fake clock, and asserts it
+// returns a timeout error exactly at want.
+func assertInterruptTimesOut(t *testing.T, want time.Duration, interrupt func(*Provider) error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		p, release := blockingInterruptProvider()
+		started := time.Now()
+		err := interrupt(p)
+		elapsed := time.Since(started)
+		close(release)
+		synctest.Wait()
+
+		if err == nil {
+			t.Fatal("interrupt with a blocked exec = nil, want a timeout error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("interrupt error = %v, want it to wrap context.DeadlineExceeded", err)
+		}
+		if elapsed != want {
+			t.Errorf("interrupt returned after %s, want %s", elapsed, want)
+		}
+	})
 }
 
 func TestInterruptWithinReturnsErrorWhenExecBlocks(t *testing.T) {
-	p := blockingInterruptProvider(t)
 	const bound = 200 * time.Millisecond
-
-	started := time.Now()
-	err := p.interruptWithin("gc-test-agent", bound)
-	elapsed := time.Since(started)
-
-	if err == nil {
-		t.Fatal("interruptWithin with a blocked exec = nil, want a timeout error")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("interruptWithin error = %v, want it to wrap context.DeadlineExceeded", err)
-	}
-	if elapsed < bound || elapsed > bound+2*time.Second {
-		t.Errorf("interruptWithin returned after %s, want about %s", elapsed, bound)
-	}
+	assertInterruptTimesOut(t, bound, func(p *Provider) error {
+		return p.interruptWithin("gc-test-agent", bound)
+	})
 }
 
 func TestInterruptReturnsWithinInterruptTimeoutWhenExecBlocks(t *testing.T) {
-	p := blockingInterruptProvider(t)
-
-	started := time.Now()
-	err := p.Interrupt("gc-test-agent")
-	elapsed := time.Since(started)
-
-	if err == nil {
-		t.Fatal("Interrupt with a blocked exec = nil, want a timeout error")
-	}
-	if elapsed < interruptTimeout || elapsed > interruptTimeout+2*time.Second {
-		t.Errorf("Interrupt returned after %s, want about interruptTimeout (%s)", elapsed, interruptTimeout)
-	}
+	assertInterruptTimesOut(t, interruptTimeout, func(p *Provider) error {
+		return p.Interrupt("gc-test-agent")
+	})
 }
 
 func TestInterruptTimeoutCoversRemoteExecLatency(t *testing.T) {
