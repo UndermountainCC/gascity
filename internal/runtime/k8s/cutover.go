@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -12,18 +13,26 @@ import (
 //
 // ExecProvider is not passed through: k8s's Exec (execInPod) is the connection
 // the carrier drives over internally; no production caller type-asserts it.
+//
+// Stop, Interrupt, IsRunning, IsAttached(WithError) and GetLastActivity go
+// straight to the underlying *Provider, as ObserveLivenessWithError does. The
+// seam adapter re-resolves the box (Runtime.Open → IsRunning) and the
+// attachment (Transport.Open → IsRunning again) before each of them: two pod
+// execs, seconds each through a remote API server, that the raw calls do not
+// need (see each method).
 type seamBackedProvider struct {
 	runtime.Provider
 	raw *Provider
 }
 
 var (
-	_ runtime.Provider                  = (*seamBackedProvider)(nil)
-	_ runtime.LivenessObserverWithError = (*seamBackedProvider)(nil)
-	_ runtime.SleepCapabilityProvider   = (*seamBackedProvider)(nil)
-	_ runtime.RelaunchProvider          = (*seamBackedProvider)(nil)
-	_ runtime.ListingAttestation        = (*seamBackedProvider)(nil)
-	_ runtime.SharedListing             = (*seamBackedProvider)(nil)
+	_ runtime.Provider                    = (*seamBackedProvider)(nil)
+	_ runtime.LivenessObserverWithError   = (*seamBackedProvider)(nil)
+	_ runtime.AttachmentObserverWithError = (*seamBackedProvider)(nil)
+	_ runtime.SleepCapabilityProvider     = (*seamBackedProvider)(nil)
+	_ runtime.RelaunchProvider            = (*seamBackedProvider)(nil)
+	_ runtime.ListingAttestation          = (*seamBackedProvider)(nil)
+	_ runtime.SharedListing               = (*seamBackedProvider)(nil)
 )
 
 // NewSeamBacked constructs a k8s provider served through the seams.
@@ -52,6 +61,49 @@ func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSe
 // into a false zombie observation.
 func (s *seamBackedProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
 	return s.raw.ObserveLivenessWithError(name, processNames)
+}
+
+// Stop deletes the session's pods through the underlying provider: one pod
+// list and the deletes, with no exec. The seam Stop's only other steps are
+// the Open probes and Attachment.Close, a no-op for k8s (seams.go), and its
+// Runtime.Teardown is this same Stop.
+func (s *seamBackedProvider) Stop(name string) error {
+	return s.raw.Stop(name)
+}
+
+// Interrupt sends Ctrl-C through the underlying provider, bounded by
+// interruptTimeout. The seam Interrupt adds only the attach() liveness gate:
+// two unbounded IsRunning execs in front of the bounded one. Without the gate,
+// a missing pod or tmux session is still a best-effort nil.
+func (s *seamBackedProvider) Interrupt(name string) error {
+	return s.raw.Interrupt(name)
+}
+
+// IsRunning passes through to the underlying provider; the seam's
+// Runtime.Open is this same probe.
+func (s *seamBackedProvider) IsRunning(name string) bool {
+	return s.raw.IsRunning(name)
+}
+
+// IsAttached passes through to the underlying provider's single probe; the
+// seam path adds the attach() liveness gate and a full Attachment.Observe
+// (activity, process and attachment execs) to read one field.
+func (s *seamBackedProvider) IsAttached(name string) bool {
+	return s.raw.IsAttached(name)
+}
+
+// IsAttachedWithError passes through to the underlying provider's
+// error-bearing probe. Without it, runtime.IsAttachedWithError falls back to
+// the bool IsAttached and drops a probe failure.
+func (s *seamBackedProvider) IsAttachedWithError(name string) (bool, error) {
+	return s.raw.IsAttachedWithError(name)
+}
+
+// GetLastActivity passes through to the underlying provider's activity read
+// (poke discount included); the seam path adds the attach() liveness gate and
+// a full Attachment.Observe, and drops the read's error.
+func (s *seamBackedProvider) GetLastActivity(name string) (time.Time, error) {
+	return s.raw.GetLastActivity(name)
 }
 
 // SleepCapability passes through to the underlying provider (non-seam).
