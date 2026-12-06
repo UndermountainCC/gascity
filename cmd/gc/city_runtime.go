@@ -4089,13 +4089,7 @@ func (cr *CityRuntime) waitForAsyncStarts() bool {
 	if cr == nil {
 		return true
 	}
-	timeout := time.Duration(0)
-	if cr.cfg != nil {
-		timeout = cr.cfg.Daemon.ShutdownTimeoutDuration()
-	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
+	timeout := shutdownAsyncWaitTimeout(cr.cfg)
 	// A force stop may leave provider Start calls to finish after shutdown has
 	// stopped waiting. That favors bounded shutdown; the next controller start
 	// re-lists live runtime sessions after the first stop pass so late-created
@@ -4113,13 +4107,7 @@ func (cr *CityRuntime) waitForAsyncStops() bool {
 	if cr == nil {
 		return true
 	}
-	timeout := time.Duration(0)
-	if cr.cfg != nil {
-		timeout = cr.cfg.Daemon.ShutdownTimeoutDuration()
-	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
+	timeout := shutdownAsyncWaitTimeout(cr.cfg)
 	if !cr.asyncStops.waitUntil(timeout, cr.forceStopRequested) {
 		if cr.stderr != nil && !cr.forceStopRequested() {
 			fmt.Fprintf(cr.stderr, "%s: async drain-ack stops still running after %s; continuing shutdown\n", cr.logPrefix, timeout) //nolint:errcheck // best-effort stderr
@@ -5297,6 +5285,60 @@ func (cr *CityRuntime) drainOrderDispatchers(ctx context.Context) {
 		}
 	}
 	cr.retiredOrderDispatchers = retained
+}
+
+// shutdownAsyncWaitTimeout is how long shutdown waits for in-flight async
+// session starts, and then again for in-flight async drain-ack stops: the
+// configured shutdown_timeout, or 5s when that is unset or zero.
+func shutdownAsyncWaitTimeout(cfg *config.City) time.Duration {
+	if cfg != nil {
+		if d := cfg.Daemon.ShutdownTimeoutDuration(); d > 0 {
+			return d
+		}
+	}
+	return 5 * time.Second
+}
+
+// controllerShutdownBudgetMargin covers the parts of shutdown that no phase
+// timeout bounds: the runtime and recorded-session listings, pass 2's
+// survivor probes, the server teardown, and the controller process exit.
+const controllerShutdownBudgetMargin = 15 * time.Second
+
+// controllerShutdownBudget returns the longest CityRuntime.shutdown can take
+// for cfg before it releases the controller, so gc stop can wait that long for
+// it instead of giving up while shutdown is still in the phase that stops the
+// sessions. It adds up the same phase timeouts shutdown itself uses:
+//
+//   - the async-start wait, then the async drain-ack stop wait
+//     (shutdownAsyncWaitTimeout each),
+//   - the order dispatcher drain (orderShutdownDrainTimeout),
+//   - the interrupt wave (interruptPerTargetTimeout per wave) and the grace
+//     wait (shutdown_timeout),
+//   - pass 2, which stops the survivors (stopPerTargetTimeoutDefault per wave),
+//
+// plus controllerShutdownBudgetMargin. A shutdown_timeout of zero skips the
+// interrupt and the grace and kills at once. A forced shutdown skips both waits,
+// the drain, the interrupt and the grace, and goes straight to the kill wave;
+// it can then run one more kill wave for sessions that late async starts left
+// running (forced shutdown never counts the async starts as drained). Waves
+// are counted from estimatedConfiguredStopTargets, as defaultStopWallClockTimeout
+// counts them. A shutdown that finishes sooner releases the controller sooner;
+// this is only the upper bound gc stop waits for.
+func controllerShutdownBudget(cfg *config.City, force bool) time.Duration {
+	targets := estimatedConfiguredStopTargets(cfg)
+	killPass := time.Duration(ceilDiv(targets, defaultMaxParallelStopsPerWave)) * stopPerTargetTimeoutDefault
+	if force {
+		return 2*killPass + controllerShutdownBudgetMargin
+	}
+	total := time.Duration(0)
+	if cfg != nil {
+		total = cfg.Daemon.ShutdownTimeoutDuration()
+	}
+	budget := 2*shutdownAsyncWaitTimeout(cfg) + orderShutdownDrainTimeout(total)
+	if total > 0 {
+		budget += time.Duration(ceilDiv(targets, defaultMaxParallelInterrupts))*interruptPerTargetTimeout(cfg) + total
+	}
+	return budget + killPass + controllerShutdownBudgetMargin
 }
 
 func orderShutdownDrainTimeout(total time.Duration) time.Duration {

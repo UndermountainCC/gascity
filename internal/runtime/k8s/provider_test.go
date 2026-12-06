@@ -682,6 +682,82 @@ func TestInterrupt(t *testing.T) {
 	}
 }
 
+func TestInterruptExecFailureStaysBestEffort(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent",
+		[]string{"tmux", "send-keys", "-t", "main", "C-c"},
+		"", errors.New("stream error: broken pipe"))
+
+	if err := p.Interrupt("gc-test-agent"); err != nil {
+		t.Fatalf("Interrupt with a failed exec = %v, want nil (best-effort)", err)
+	}
+}
+
+// blockingInterruptProvider returns a provider whose in-pod exec blocks, the
+// way a wedged pod exec does, until the test ends. The fake exec ignores its
+// context, so only Interrupt's own bound can end the wait.
+func blockingInterruptProvider(t *testing.T) *Provider {
+	t.Helper()
+	fake := newFakeK8sOps()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	fake.execFunc = func(string, []string) (string, error) {
+		<-release
+		return "", nil
+	}
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	return p
+}
+
+func TestInterruptWithinReturnsErrorWhenExecBlocks(t *testing.T) {
+	p := blockingInterruptProvider(t)
+	const bound = 200 * time.Millisecond
+
+	started := time.Now()
+	err := p.interruptWithin("gc-test-agent", bound)
+	elapsed := time.Since(started)
+
+	if err == nil {
+		t.Fatal("interruptWithin with a blocked exec = nil, want a timeout error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("interruptWithin error = %v, want it to wrap context.DeadlineExceeded", err)
+	}
+	if elapsed < bound || elapsed > bound+2*time.Second {
+		t.Errorf("interruptWithin returned after %s, want about %s", elapsed, bound)
+	}
+}
+
+func TestInterruptReturnsWithinInterruptTimeoutWhenExecBlocks(t *testing.T) {
+	p := blockingInterruptProvider(t)
+
+	started := time.Now()
+	err := p.Interrupt("gc-test-agent")
+	elapsed := time.Since(started)
+
+	if err == nil {
+		t.Fatal("Interrupt with a blocked exec = nil, want a timeout error")
+	}
+	if elapsed < interruptTimeout || elapsed > interruptTimeout+2*time.Second {
+		t.Errorf("Interrupt returned after %s, want about interruptTimeout (%s)", elapsed, interruptTimeout)
+	}
+}
+
+func TestInterruptTimeoutCoversRemoteExecLatency(t *testing.T) {
+	// A pod exec from a host far from the API server costs about 2.65s; the
+	// controller's interrupt wave gives each target shutdown_timeout + 2s,
+	// 7s at the default shutdown_timeout.
+	if interruptTimeout < 3*time.Second {
+		t.Errorf("interruptTimeout = %s, want at least 3s", interruptTimeout)
+	}
+	if interruptTimeout >= 7*time.Second {
+		t.Errorf("interruptTimeout = %s, want under the 7s default interrupt-wave cap", interruptTimeout)
+	}
+}
+
 func TestMetaOps(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)
