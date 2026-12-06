@@ -592,7 +592,7 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	if _, err := buildRuntimeRegistry().New("k8s", sc, "city", t.TempDir()); err != nil {
 		t.Fatalf("builtin K8s provider construction: %v", err)
 	}
-	hybridProvider, err := newHybridProvider(sc, "city", t.TempDir())
+	hybridProvider, err := newHybridProvider(buildRuntimeRegistry(), sc, "city", t.TempDir())
 	if err != nil {
 		t.Fatalf("hybrid provider construction: %v", err)
 	}

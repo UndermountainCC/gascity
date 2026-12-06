@@ -96,14 +96,15 @@ func buildRuntimeRegistry() *registry.Registry {
 	// internal/runtime/herdr-provider-design.md. Agents run on the host, and
 	// runPreStart executes cfg.PreStart there before the agent is created.
 	must(r.Register("herdr", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
-		session := cityName
-		if session == "" {
-			session = "default"
-		}
-		return sessionherdr.New(session, providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
+		return sessionherdr.New(herdrSessionForCity(cityName), providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
 	}, hostFilesystemAndPreStart))
 	must(r.Register("hybrid", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
-		return newHybridProvider(sc, cityName, cityPath)
+		// The legs resolve against a fresh builtin registry, so only builtin
+		// names are legs, even on a per-city Clone that adds pack-declared
+		// runtimes. The local registry r is not captured: the providerledger
+		// catalog guard forbids any use of it beyond direct registration.
+		// The package runtimeRegistry is not used: that is an init cycle.
+		return newHybridProvider(buildRuntimeRegistry(), sc, cityName, cityPath)
 	}))
 	must(r.RegisterPrefix("exec:", func(name string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		script := strings.TrimPrefix(name, "exec:")
@@ -327,4 +328,13 @@ func acpProviderConfig(a config.ACPSessionConfig) sessionacp.Config {
 		StopGrace:         a.StopGraceDuration(),
 		CancelTimeout:     a.CancelTimeoutDuration(),
 	}
+}
+
+// herdrSessionForCity is the herdr session a city's herdr runtime uses: the
+// city's name, else "default". The hybrid's herdr mirror tabs go in it too.
+func herdrSessionForCity(cityName string) string {
+	if cityName == "" {
+		return "default"
+	}
+	return cityName
 }
