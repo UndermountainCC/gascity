@@ -285,3 +285,77 @@ func TestRemoteStageUnmarkRefusesInAPod(t *testing.T) {
 		t.Errorf("the record was removed: %v", err)
 	}
 }
+
+// newHybridHerdrRemoteStageSource is a controller city directory whose
+// session provider is hybrid with a herdr local leg and a k8s remote leg, as
+// initCityInPod copies it into a pod.
+func newHybridHerdrRemoteStageSource(t *testing.T) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "controller-city")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "[workspace]\nname = \"template\"\nprovider = \"claude\"\n\n[providers.claude]\nbase = \"builtin:claude\"\n\n" +
+		"[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"hybrid\"\nremote_match = \"podprobe\"\n\n" +
+		"[session.hybrid]\nlocal = \"herdr\"\nremote = \"k8s\"\n"
+	if err := os.WriteFile(filepath.Join(src, "city.toml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "pack.toml"), []byte("[pack]\nname = \"template\"\nschema = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeScopeProjectID(t, src, "prj-controller")
+	return src
+}
+
+// TestRemoteStageInitOfHybridHerdrCityNeedsNoHerdr is the pod-side gc init
+// of a hybrid city whose local leg is herdr, with no herdr on PATH (the agent
+// image has none). The pod runs only the k8s leg, so the init succeeds, both
+// as initCityInPod runs it (the pod's remote-stage environment, no flag) and
+// with --remote-stage. The same init on the controller host still fails,
+// naming herdr.
+func TestRemoteStageInitOfHybridHerdrCityNeedsNoHerdr(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_DOLT", "skip")
+	configureIsolatedRuntimeEnv(t)
+	// GC_SESSION overrides the city's session selection; initCityInPod runs
+	// gc init under env -i, so the pod has none.
+	t.Setenv("GC_SESSION", "")
+	stubMissingTools(t, "herdr")
+
+	t.Run("host", func(t *testing.T) {
+		t.Setenv(remoteStageControllerEnv, "")
+		t.Setenv(remoteStageCityEnv, "")
+		setInitRemoteStage(t, "")
+		var stdout, stderr bytes.Buffer
+		code := doInitFromDirWithOptionsInternal(newHybridHerdrRemoteStageSource(t), filepath.Join(t.TempDir(), "city"), "", &stdout, &stderr, true, true, hostedDoltInitOptions{})
+		if code == 0 {
+			t.Fatalf("host init of a hybrid(local=herdr) city without herdr succeeded; stderr=%s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "missing required dependencies") || !strings.Contains(stderr.String(), "  - herdr") {
+			t.Fatalf("host init stderr = %q, want the missing-dependency message naming herdr", stderr.String())
+		}
+	})
+	t.Run("pod environment", func(t *testing.T) {
+		t.Setenv(remoteStageControllerEnv, "/city")
+		t.Setenv(remoteStageCityEnv, "template")
+		setInitRemoteStage(t, "")
+		var stdout, stderr bytes.Buffer
+		if code := doInitFromDirWithOptionsInternal(newHybridHerdrRemoteStageSource(t), filepath.Join(t.TempDir(), "workspace"), "", &stdout, &stderr, true, true, hostedDoltInitOptions{}); code != 0 {
+			t.Fatalf("pod init (remote-stage env) of a hybrid(local=herdr) city without herdr = %d; stderr=%s", code, stderr.String())
+		}
+	})
+	t.Run("--remote-stage", func(t *testing.T) {
+		t.Setenv(remoteStageControllerEnv, "")
+		t.Setenv(remoteStageCityEnv, "")
+		setInitRemoteStage(t, "/city")
+		pod := filepath.Join(t.TempDir(), "workspace")
+		var stdout, stderr bytes.Buffer
+		if code := doInitFromDirWithOptionsInternal(newHybridHerdrRemoteStageSource(t), pod, "", &stdout, &stderr, true, true, hostedDoltInitOptions{}); code != 0 {
+			t.Fatalf("gc init --from --remote-stage of a hybrid(local=herdr) city without herdr = %d; stderr=%s", code, stderr.String())
+		}
+		if _, ok, err := readRemoteStage(pod); err != nil || !ok {
+			t.Fatalf("the pod has no remote-stage record: ok=%v err=%v", ok, err)
+		}
+	})
+}
