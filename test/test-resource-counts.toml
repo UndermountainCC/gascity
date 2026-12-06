@@ -1004,6 +1004,11 @@ resource = "environment"
 calls = 3
 
 [[count]]
+path = "cmd/gc/hybrid_legs_test.go"
+resource = "environment"
+calls = 1
+
+[[count]]
 path = "cmd/gc/infra_class_purge_batched_bd_integration_test.go"
 resource = "fixed_sleep"
 calls = 1
@@ -2774,6 +2779,11 @@ calls = 1
 [[count]]
 path = "internal/runtime/k8s/staging_test.go"
 resource = "fixed_sleep"
+calls = 1
+
+[[count]]
+path = "internal/runtime/k8s/state_writer_script_test.go"
+resource = "subprocess"
 calls = 1
 
 [[count]]
