@@ -40,9 +40,11 @@ const argvSeparator = "--"
 // them from stderr and from herdr's own message.
 //
 // Doing this inside [client.run] makes both channels safe through every verb,
-// including ones not yet written. Note that it holds only while `--env` is the
-// sole way to give a herdr pane an environment; a private env channel would be
-// better and would make this rule vestigial.
+// including ones not yet written. An environment holding a secret value no
+// longer reaches `--env` at all — [client.createPane] sends it over herdr's
+// private socket instead — so for env this rule is defense in depth: it keeps a
+// value the allow list misjudges, or a future verb that emits `--env` on its
+// own, out of error text.
 //
 // Anything else must be declared by whoever built the argv, never recovered
 // from it. A herdr argv arrives as a flat []string, and asking which element is

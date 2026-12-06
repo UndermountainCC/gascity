@@ -188,10 +188,15 @@ func (f *fakeWorktreeHerdr) listWorktrees(t *testing.T, repo string, entries ...
 // rig "myrig", tab "chat".
 const worktreeSessionName = "myrig--city__chat"
 
+// newWorktreeProvider wires a Provider at the worktree fake. Pane-creating
+// requests whose env holds a secret reach the fake through the socket bridge
+// (bridgeToFakeCLI); a test that needs the bridge's record calls
+// bridgeCreatesToFakeCLI again.
 func newWorktreeProvider(t *testing.T, f *fakeWorktreeHerdr) *Provider {
 	t.Helper()
 	p := New("testwt", t.TempDir(), t.TempDir(), 0, 0)
 	p.c.bin = f.bin
+	bridgeCreatesToFakeCLI(t, p.c)
 	return p
 }
 

@@ -1226,7 +1226,8 @@ func (c *client) findWorkspaceInfo(ctx context.Context, label string) (workspace
 // workspaceCreate makes a workspace labeled label whose root shell pane is
 // created with the given cwd and env, and returns the default tab and root pane
 // (the agent's pane) herdr auto-spawns inside it. Callers that need the new
-// workspace's id use workspaceCreateWithID.
+// workspace's id use workspaceCreateWithID. An env holding a secret value is
+// sent over the socket, never as argv (see createPane).
 func (c *client) workspaceCreate(ctx context.Context, label, cwd string, env map[string]string) (tabID, paneID string, err error) {
 	_, tabID, paneID, err = c.workspaceCreateWithID(ctx, label, cwd, env)
 	return tabID, paneID, err
@@ -1239,10 +1240,7 @@ func (c *client) workspaceCreateWithID(ctx context.Context, label, cwd string, e
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
-	for k, v := range env {
-		args = append(args, "--env", k+"="+v)
-	}
-	res, err := c.run(ctx, args...)
+	res, err := c.createPane(ctx, "workspace.create", args, paneCreateParams{Label: label, Cwd: cwd, Env: env})
 	if err != nil {
 		return "", "", "", err
 	}
@@ -1280,16 +1278,14 @@ func (c *client) listTabs(ctx context.Context, wsID string) ([]tabInfo, error) {
 
 // tabCreate makes a tab labeled label in wsID whose root shell pane is created
 // with the given cwd and env, and returns the tab id plus that root pane (the
-// agent's pane).
+// agent's pane). An env holding a secret value is sent over the socket, never
+// as argv (see createPane).
 func (c *client) tabCreate(ctx context.Context, wsID, label, cwd string, env map[string]string) (tabID, paneID string, err error) {
 	args := []string{"tab", "create", "--workspace", wsID, "--label", label}
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
-	for k, v := range env {
-		args = append(args, "--env", k+"="+v)
-	}
-	res, err := c.run(ctx, args...)
+	res, err := c.createPane(ctx, "tab.create", args, paneCreateParams{WorkspaceID: wsID, Label: label, Cwd: cwd, Env: env})
 	if err != nil {
 		return "", "", err
 	}
@@ -1674,16 +1670,14 @@ func (c *client) listPanes(ctx context.Context, wsID string) ([]paneEntry, error
 }
 
 // paneSplit splits anchor downward without focus and returns the new shell
-// pane, created with cwd and env exactly as tabCreate creates a tab's pane.
+// pane, created with cwd and env exactly as tabCreate creates a tab's pane,
+// over the socket when env holds a secret value (see createPane).
 func (c *client) paneSplit(ctx context.Context, anchor, cwd string, env map[string]string) (paneEntry, error) {
 	args := []string{"pane", "split", anchor, "--direction", "down", "--no-focus"}
 	if cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
-	for k, v := range env {
-		args = append(args, "--env", k+"="+v)
-	}
-	res, err := c.run(ctx, args...)
+	res, err := c.createPane(ctx, "pane.split", args, paneCreateParams{TargetPaneID: anchor, Direction: "down", Cwd: cwd, RightClick: "herdr", Env: env})
 	if err != nil {
 		return paneEntry{}, err
 	}

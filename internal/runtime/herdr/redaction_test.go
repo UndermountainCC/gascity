@@ -328,44 +328,6 @@ func TestClientRunErrorsOmitCredentials(t *testing.T) {
 	}
 }
 
-// TestWorkspaceAndTabCreateOmitCredentials pins that end to end for the two
-// verbs that actually put credentials in a herdr argv. They are the reason this
-// file exists: the pane's environment is how ANTHROPIC_API_KEY,
-// ANTHROPIC_AUTH_TOKEN and GC_INSTANCE_TOKEN reach an agent.
-func TestWorkspaceAndTabCreateOmitCredentials(t *testing.T) {
-	env := map[string]string{"ANTHROPIC_AUTH_TOKEN": sentinel, "GC_RIG": "hauler"}
-
-	for _, tc := range []struct {
-		name string
-		call func(c *client) error
-	}{
-		{"workspace create", func(c *client) error {
-			_, _, err := c.workspaceCreate(context.Background(), "rig-a", "/data/projects/x", env)
-			return err
-		}},
-		{"tab create", func(c *client) error {
-			_, _, err := c.tabCreate(context.Background(), "ws-1", "agent-a", "/data/projects/x", env)
-			return err
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.call(&client{session: "gc-test", bin: writeFakeHerdr(t, echoArgvScript)})
-			if err == nil {
-				t.Fatal("create against a failing herdr returned no error")
-			}
-			if strings.Contains(err.Error(), sentinel) {
-				t.Errorf("leaks the credential: %v", err)
-			}
-			if !strings.Contains(err.Error(), "ANTHROPIC_AUTH_TOKEN="+redactedValue) {
-				t.Errorf("does not name the redacted assignment, so this test proves nothing: %v", err)
-			}
-			if !strings.Contains(err.Error(), "GC_RIG=hauler") {
-				t.Errorf("redacted an argv-safe value: %v", err)
-			}
-		})
-	}
-}
-
 // TestClientErrorsRedactCredentialsHerdrEchoedBack covers the channel the argv
 // redaction alone does not close. herdr echoes the offending operand on its
 // ordinary failure paths — an unknown flag or a rejected assignment comes back
