@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -679,6 +680,84 @@ func TestInterrupt(t *testing.T) {
 	}
 	if !found {
 		t.Error("no tmux send-keys C-c call recorded")
+	}
+}
+
+func TestInterruptExecFailureStaysBestEffort(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent",
+		[]string{"tmux", "send-keys", "-t", "main", "C-c"},
+		"", errors.New("stream error: broken pipe"))
+
+	if err := p.Interrupt("gc-test-agent"); err != nil {
+		t.Fatalf("Interrupt with a failed exec = %v, want nil (best-effort)", err)
+	}
+}
+
+// blockingInterruptProvider returns a provider whose in-pod exec blocks, the
+// way a wedged pod exec does, until release is closed. The fake exec ignores
+// its context, so only Interrupt's own bound can end the wait.
+func blockingInterruptProvider() (*Provider, chan struct{}) {
+	fake := newFakeK8sOps()
+	release := make(chan struct{})
+	fake.execFunc = func(string, []string) (string, error) {
+		<-release
+		return "", nil
+	}
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	return p, release
+}
+
+// assertInterruptTimesOut runs interrupt against a blocked exec under a
+// synctest bubble, so the bound passes on the fake clock, and asserts it
+// returns a timeout error exactly at want.
+func assertInterruptTimesOut(t *testing.T, want time.Duration, interrupt func(*Provider) error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		p, release := blockingInterruptProvider()
+		started := time.Now()
+		err := interrupt(p)
+		elapsed := time.Since(started)
+		close(release)
+		synctest.Wait()
+
+		if err == nil {
+			t.Fatal("interrupt with a blocked exec = nil, want a timeout error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("interrupt error = %v, want it to wrap context.DeadlineExceeded", err)
+		}
+		if elapsed != want {
+			t.Errorf("interrupt returned after %s, want %s", elapsed, want)
+		}
+	})
+}
+
+func TestInterruptWithinReturnsErrorWhenExecBlocks(t *testing.T) {
+	const bound = 200 * time.Millisecond
+	assertInterruptTimesOut(t, bound, func(p *Provider) error {
+		return p.interruptWithin("gc-test-agent", bound)
+	})
+}
+
+func TestInterruptReturnsWithinInterruptTimeoutWhenExecBlocks(t *testing.T) {
+	assertInterruptTimesOut(t, interruptTimeout, func(p *Provider) error {
+		return p.Interrupt("gc-test-agent")
+	})
+}
+
+func TestInterruptTimeoutCoversRemoteExecLatency(t *testing.T) {
+	// A pod exec from a host far from the API server costs about 2.65s; the
+	// controller's interrupt wave gives each target shutdown_timeout + 2s,
+	// 7s at the default shutdown_timeout.
+	if interruptTimeout < 3*time.Second {
+		t.Errorf("interruptTimeout = %s, want at least 3s", interruptTimeout)
+	}
+	if interruptTimeout >= 7*time.Second {
+		t.Errorf("interruptTimeout = %s, want under the 7s default interrupt-wave cap", interruptTimeout)
 	}
 }
 
