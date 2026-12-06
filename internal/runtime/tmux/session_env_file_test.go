@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -308,5 +309,104 @@ func TestSetEnvironmentFailsClosedWhenFileUnwritable(t *testing.T) {
 	}
 	if len(fake.calls) != 0 {
 		t.Errorf("no tmux command may run once staging failed: %v", fake.calls)
+	}
+}
+
+// stagedFileSnapshot is what a sourced command file held, and its modes, at
+// the moment tmux was told to source it.
+type stagedFileSnapshot struct {
+	path              string
+	body              string
+	fileMode, dirMode os.FileMode
+}
+
+// stagedFileReader is an executor that records every call like fakeExecutor
+// and, on a source-file call, reads the staged file the way tmux would —
+// during the call, before the caller removes it.
+type stagedFileReader struct {
+	fakeExecutor
+	t      *testing.T
+	staged []stagedFileSnapshot
+}
+
+func (r *stagedFileReader) execute(args []string) (string, error) {
+	r.snapshot(args)
+	return r.fakeExecutor.execute(args)
+}
+
+func (r *stagedFileReader) executeCtx(ctx context.Context, args []string) (string, error) {
+	r.snapshot(args)
+	return r.fakeExecutor.executeCtx(ctx, args)
+}
+
+func (r *stagedFileReader) snapshot(args []string) {
+	if n := len(args); n >= 2 && args[n-2] == "source-file" {
+		path := args[n-1]
+		body, err := os.ReadFile(path)
+		if err != nil {
+			r.t.Fatalf("staged file unreadable during source-file: %v", err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			r.t.Fatalf("stat staged file: %v", err)
+		}
+		di, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			r.t.Fatalf("stat staged dir: %v", err)
+		}
+		r.staged = append(r.staged, stagedFileSnapshot{path, string(body), fi.Mode().Perm(), di.Mode().Perm()})
+	}
+}
+
+// TestSessionCredentialsReachSessionOnlyThroughPrivateFile pins the
+// credentials gc actually hands a session — the Dolt passwords and the Claude
+// OAuth token — end to end through a session start: none is on any tmux argv,
+// each reaches the session through the sourced command file (quoted so tmux
+// reads it back byte for byte), that file is 0600 in a 0700 directory while
+// tmux reads it, and it is gone once the start returns.
+func TestSessionCredentialsReachSessionOnlyThroughPrivateFile(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	creds := map[string]string{
+		"GC_DOLT_PASSWORD":        "dolt-canary-1f0e",
+		"BEADS_DOLT_PASSWORD":     "beads-dolt-canary-2a9c",
+		"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-canary-3b7d 'q\" $x #{y}",
+	}
+	r := &stagedFileReader{t: t}
+	tm := NewTmux()
+	tm.exec = r
+
+	env := map[string]string{"GC_RIG": "rig-a", "LANG": "C.UTF-8"}
+	for k, v := range creds {
+		env[k] = v
+	}
+	if err := tm.NewSessionWithCommandAndEnv("gc-test-creds", "/work", "claude", env); err != nil {
+		t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
+	}
+
+	for _, call := range r.calls {
+		joined := strings.Join(call, "\x00")
+		for k, v := range creds {
+			if strings.Contains(joined, v) {
+				t.Errorf("value of %s reached tmux argv: %v", k, call)
+			}
+		}
+	}
+	if len(r.staged) != 1 {
+		t.Fatalf("source-file calls = %d, want 1 (calls: %v)", len(r.staged), r.calls)
+	}
+	got := r.staged[0]
+	if got.fileMode != 0o600 || got.dirMode != 0o700 {
+		t.Errorf("staged file mode %04o in dir mode %04o, want 0600 in 0700", got.fileMode, got.dirMode)
+	}
+	for k, v := range creds {
+		if want := tmuxQuote(k + "=" + v); !strings.Contains(got.body, want) {
+			t.Errorf("staged file does not hand the session %s (want %s in %q)", k, want, got.body)
+		}
+	}
+	if _, err := os.Stat(got.path); !os.IsNotExist(err) {
+		t.Errorf("staged file survived the start: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(got.path)); !os.IsNotExist(err) {
+		t.Errorf("staged dir survived the start: %v", err)
 	}
 }

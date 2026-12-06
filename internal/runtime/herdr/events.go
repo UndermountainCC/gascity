@@ -212,7 +212,7 @@ func (s *sessionEventStream) runCycle(ctx context.Context) (resubscribe bool, er
 	defer stopAfter()
 
 	_ = conn.SetDeadline(time.Now().Add(sessionEventOpTimeout))
-	if err := sockSend(conn, "events.subscribe", subscribeParams{Subscriptions: subs}); err != nil {
+	if err := sockSend(conn, "gc-evt-", "events.subscribe", subscribeParams{Subscriptions: subs}); err != nil {
 		return false, fmt.Errorf("herdr events.subscribe: %w", err)
 	}
 	reader := bufio.NewReader(conn)
@@ -411,11 +411,11 @@ func (c *client) dialSocket(ctx context.Context) (net.Conn, error) {
 	return c.dialUnix(dctx, c.socketPath())
 }
 
-// sockSend writes one request line. params must be non-nil — the server
-// rejects requests without a params field.
-func sockSend(conn net.Conn, method string, params any) error {
+// sockSend writes one request line, its id idPrefix plus a counter. params
+// must be non-nil — the server rejects requests without a params field.
+func sockSend(conn net.Conn, idPrefix, method string, params any) error {
 	b, err := json.Marshal(sockRequest{
-		ID:     "gc-evt-" + strconv.FormatUint(sockRequestID.Add(1), 10),
+		ID:     idPrefix + strconv.FormatUint(sockRequestID.Add(1), 10),
 		Method: method,
 		Params: params,
 	})
@@ -451,7 +451,7 @@ func (c *client) sockAgentList(ctx context.Context) ([]agentInfo, error) {
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(sessionEventOpTimeout))
-	if err := sockSend(conn, "agent.list", struct{}{}); err != nil {
+	if err := sockSend(conn, "gc-evt-", "agent.list", struct{}{}); err != nil {
 		return nil, fmt.Errorf("herdr agent.list (socket): %w", err)
 	}
 	res, err := readSockResponse(bufio.NewReader(conn))
