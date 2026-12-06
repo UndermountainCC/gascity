@@ -41,6 +41,13 @@ var (
 // used by ObserveLivenessWithError and identity metadata reads.
 const livenessObservationTimeout = 10 * time.Second
 
+// interruptTimeout bounds Interrupt: the pod lookup plus the in-pod tmux
+// send-keys exec. An exec from a host whose API server is far from the pod's
+// node costs about 2.65s, and the lookup is one more API round trip, so the
+// bound leaves headroom above 3s while staying under the controller's
+// interrupt-wave cap at the default shutdown_timeout (5s + 2s).
+const interruptTimeout = 5 * time.Second
+
 // Provider is a native Kubernetes session provider using client-go.
 // Eliminates subprocess overhead by making direct API calls over reused
 // HTTP/2 connections. Pod manifests are compatible with gc-session-k8s.
@@ -682,10 +689,31 @@ func (p *Provider) Stop(name string) error {
 	return nil
 }
 
-// Interrupt sends Ctrl-C to the tmux session inside the pod.
+// Interrupt sends Ctrl-C to the tmux session inside the pod. It is
+// best-effort: a missing pod or a failed exec is not an error. An exec that
+// does not answer within interruptTimeout is, and Interrupt returns at that
+// bound instead of waiting for it.
 func (p *Provider) Interrupt(name string) error {
-	_ = p.carrier().Interrupt(context.Background(), name) // best-effort
-	return nil
+	return p.interruptWithin(name, interruptTimeout)
+}
+
+// interruptWithin is Interrupt bounded by timeout. The bound holds even when
+// the exec does not honor its context: the exec is left to finish on its own,
+// and its result is dropped.
+func (p *Provider) interruptWithin(name string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- p.carrier().Interrupt(ctx, name) }()
+	select {
+	case err := <-done:
+		if err != nil && ctx.Err() != nil {
+			return fmt.Errorf("k8s interrupt %q: no answer within %s: %w", name, timeout, err)
+		}
+		return nil // best-effort
+	case <-ctx.Done():
+		return fmt.Errorf("k8s interrupt %q: no answer within %s: %w", name, timeout, ctx.Err())
+	}
 }
 
 // IsRunning reports whether the session has a running pod with a live tmux session.
