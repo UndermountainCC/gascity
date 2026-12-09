@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,7 +35,10 @@ func TestProviderImplementsInterface(_ *testing.T) {
 	var _ runtime.Provider = (*Provider)(nil)
 }
 
-func TestManagedServiceAliasDefaults(t *testing.T) {
+// TestManagedServiceAliasUnsetIsUnconfigured: without GC_K8S_DOLT_* no pod
+// Dolt endpoint is configured, whatever GC_DOLT_* the controller has. The
+// in-cluster default is applied later, for gc-managed targets only.
+func TestManagedServiceAliasUnsetIsUnconfigured(t *testing.T) {
 	t.Setenv("GC_DOLT_HOST", "canonical-dolt.example.com")
 	t.Setenv("GC_DOLT_PORT", "4407")
 
@@ -42,11 +46,8 @@ func TestManagedServiceAliasDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("managedServiceAlias() error = %v", err)
 	}
-	if host != podManagedDoltHost {
-		t.Fatalf("host = %q, want %q", host, podManagedDoltHost)
-	}
-	if port != podManagedDoltPort {
-		t.Fatalf("port = %q, want %q", port, podManagedDoltPort)
+	if host != "" || port != "" {
+		t.Fatalf("managedServiceAlias() = %q, %q; want unconfigured", host, port)
 	}
 }
 
@@ -4169,5 +4170,153 @@ func TestStartFailsWhenPodBeadsInitFails(t *testing.T) {
 				t.Error("failed beads init left the pod running")
 			}
 		})
+	}
+}
+
+// localOnlyPodEnv is a pod-capable session env for a Dolt store only the
+// controller host can reach, with the scoped identity cmd/gc resolves for it.
+func localOnlyPodEnv(extra map[string]string) map[string]string {
+	env := runtimetest.LocalOnlyDoltEnv()
+	env["GC_AGENT"] = "worker"
+	env["GC_BEADS_PROJECT_ID"] = "project-hq"
+	env["GC_BEADS_PREFIX"] = "hq"
+	env["GC_DOLT_DATABASE"] = "hq"
+	env["GC_STORE_ROOT"] = "/city"
+	maps.Copy(env, extra)
+	return env
+}
+
+// TestBuildPodEnvProjectsConfiguredEndpointForLocalOnlyDoltScope pins the pod
+// half of a bd-owned Dolt scope. The controller's projection carries
+// no host and no port, because bd's proxy or direct-local server listens only
+// on the controller host. A pod must instead get the endpoint the operator
+// configured with GC_K8S_DOLT_HOST/PORT, and none of the controller-local
+// selectors: with BEADS_DOLT_PROXIED_SERVER=1 a pod's bd would start a proxy
+// of its own against a data directory the pod does not have.
+func TestBuildPodEnvProjectsConfiguredEndpointForLocalOnlyDoltScope(t *testing.T) {
+	for name, extra := range map[string]map[string]string{
+		"proxied": {
+			"BEADS_DOLT_PROXIED_SERVER":      "1",
+			"BEADS_PROXIED_SERVER_ROOT_PATH": "/host/city/.beads/proxieddb",
+			"GC_BEADS_BACKEND":               "dolt",
+		},
+		"direct-local": {
+			"GC_DOLT_USER":             "probe",
+			"BEADS_DOLT_SERVER_USER":   "probe",
+			"BEADS_DOLT_SERVER_MODE":   "",
+			"BEADS_DOLT_SERVER_HOST":   "",
+			"BEADS_DOLT_SHARED_SERVER": "0",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := mustBuildPodEnv(t, localOnlyPodEnv(extra), "/workspace", "10.42.3.1", "3307")
+			envMap := map[string]string{}
+			for _, e := range env {
+				envMap[e.Name] = e.Value
+			}
+			for key, want := range map[string]string{
+				"GC_DOLT_HOST":           "10.42.3.1",
+				"GC_DOLT_PORT":           "3307",
+				"BEADS_DOLT_SERVER_HOST": "10.42.3.1",
+				"BEADS_DOLT_SERVER_PORT": "3307",
+			} {
+				if got := envMap[key]; got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+			for _, key := range []string{"GC_DOLT_LOCAL_ONLY", "GC_DOLT_MANAGED_LOCAL", "BEADS_DOLT_PROXIED_SERVER", "BEADS_PROXIED_SERVER_ROOT_PATH"} {
+				if got, ok := envMap[key]; ok {
+					t.Errorf("%s = %q reached the pod; it selects a controller-local server", key, got)
+				}
+			}
+			if extra["GC_DOLT_USER"] != "" && envMap["GC_DOLT_USER"] != extra["GC_DOLT_USER"] {
+				t.Errorf("GC_DOLT_USER = %q, want the credential passed through unchanged", envMap["GC_DOLT_USER"])
+			}
+		})
+	}
+}
+
+// TestBuildPodEnvRefusesLocalOnlyDoltScopeWithoutConfiguredEndpoint: the
+// in-cluster default alias stands in for gc's managed server only. A bd-owned
+// store has no such service, so without GC_K8S_DOLT_HOST/PORT the pod start
+// fails with ErrPodDoltEndpointUnconfigured rather than producing a pod with
+// no Dolt target, or one aimed at a service nobody deployed.
+func TestBuildPodEnvRefusesLocalOnlyDoltScopeWithoutConfiguredEndpoint(t *testing.T) {
+	_, err := buildPodEnv(localOnlyPodEnv(nil), "/workspace", "", "")
+	if !errors.Is(err, ErrPodDoltEndpointUnconfigured) {
+		t.Fatalf("buildPodEnv error = %v, want ErrPodDoltEndpointUnconfigured", err)
+	}
+}
+
+// TestBuildPodEnvManagedTargetsKeepDefaultAliasWhenUnconfigured: an
+// unconfigured endpoint still means the in-cluster default for gc-managed
+// targets, as before.
+func TestBuildPodEnvManagedTargetsKeepDefaultAliasWhenUnconfigured(t *testing.T) {
+	for name, cfgEnv := range map[string]map[string]string{
+		"withheld managed-local": runtimetest.WithheldManagedDoltEnv(),
+		"managed port":           {"GC_DOLT_PORT": "31364"},
+		"loopback host":          {"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "3308"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			envMap := map[string]string{}
+			for _, e := range mustBuildPodEnv(t, cfgEnv, "/workspace", "", "") {
+				envMap[e.Name] = e.Value
+			}
+			if envMap["GC_DOLT_HOST"] != podManagedDoltHost || envMap["GC_DOLT_PORT"] != podManagedDoltPort {
+				t.Fatalf("target = %q:%q, want the default alias %s:%s", envMap["GC_DOLT_HOST"], envMap["GC_DOLT_PORT"], podManagedDoltHost, podManagedDoltPort)
+			}
+		})
+	}
+	for _, e := range mustBuildPodEnv(t, map[string]string{"GC_DOLT_HOST": "", "GC_DOLT_PORT": ""}, "/workspace", "", "") {
+		switch e.Name {
+		case "GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT":
+			t.Fatalf("%s = %q projected for a scope without Dolt", e.Name, e.Value)
+		}
+	}
+}
+
+// TestResolvePodHostedDoltIdentityProjectsLocalOnlyCityStore covers the City
+// half that initCityInPod passes to gc init: a local-only City store needs the
+// configured endpoint and its full identity, like any hosted one.
+func TestResolvePodHostedDoltIdentityProjectsLocalOnlyCityStore(t *testing.T) {
+	env := map[string]string{
+		"GC_K8S_CITY_DOLT_HOST":        "",
+		"GC_K8S_CITY_DOLT_PORT":        "",
+		"GC_K8S_CITY_DOLT_LOCAL_ONLY":  "1",
+		"GC_K8S_CITY_BEADS_PROJECT_ID": "project-hq",
+		"GC_K8S_CITY_BEADS_PREFIX":     "hq",
+		"GC_K8S_CITY_DOLT_DATABASE":    "hq",
+		"GC_K8S_CITY_STORE_ROOT":       "/city",
+	}
+	identity, err := resolvePodHostedDoltIdentity(env, "GC_K8S_CITY_", "10.42.3.1", "3307")
+	if err != nil {
+		t.Fatalf("resolvePodHostedDoltIdentity: %v", err)
+	}
+	if identity == nil || identity.Host != "10.42.3.1" || identity.Port != "3307" || identity.Database != "hq" || identity.ProjectID != "project-hq" {
+		t.Fatalf("identity = %+v, want hq at 10.42.3.1:3307", identity)
+	}
+	if _, err := resolvePodHostedDoltIdentity(env, "GC_K8S_CITY_", "", ""); !errors.Is(err, ErrPodDoltEndpointUnconfigured) {
+		t.Fatalf("unconfigured endpoint error = %v, want ErrPodDoltEndpointUnconfigured", err)
+	}
+	delete(env, "GC_K8S_CITY_DOLT_DATABASE")
+	if _, err := resolvePodHostedDoltIdentity(env, "GC_K8S_CITY_", "10.42.3.1", "3307"); err == nil || !strings.Contains(err.Error(), "missing scoped store identity GC_K8S_CITY_DOLT_DATABASE") {
+		t.Fatalf("missing database error = %v, want missing scoped store identity", err)
+	}
+}
+
+// TestStartRefusesLocalOnlyDoltSessionWithoutConfiguredEndpoint: the refusal
+// happens before any pod exists, and the typed error survives Start's wrapping.
+func TestStartRefusesLocalOnlyDoltSessionWithoutConfiguredEndpoint(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	p.managedServiceHost, p.managedServicePort = "", ""
+	err := p.Start(context.Background(), "s-worker", runtime.Config{Command: "agent", Env: localOnlyPodEnv(nil)})
+	if !errors.Is(err, ErrPodDoltEndpointUnconfigured) {
+		t.Fatalf("Start error = %v, want ErrPodDoltEndpointUnconfigured", err)
+	}
+	for _, c := range fake.calls {
+		if c.method == "createPod" {
+			t.Fatal("Start created a pod for a local-only Dolt session without an endpoint")
+		}
 	}
 }

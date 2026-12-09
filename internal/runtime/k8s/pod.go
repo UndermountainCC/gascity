@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -340,17 +341,36 @@ func projectControllerRuntimePathToPod(path, ctrlCity, ctrlRuntimeDir, podRuntim
 	return path
 }
 
+// ErrPodDoltEndpointUnconfigured reports a session whose store is a Dolt
+// server only the controller host can reach (GC_DOLT_LOCAL_ONLY=1: a bd-owned
+// proxied-server or direct-local scope) while the provider has no pod Dolt
+// endpoint configured with GC_K8S_DOLT_HOST and GC_K8S_DOLT_PORT. The pod is
+// refused before it is created, rather than started with no Dolt target.
+var ErrPodDoltEndpointUnconfigured = errors.New("no pod Dolt endpoint configured: the session's Dolt store is reachable only on the controller host (bd-owned proxied-server or direct-local server); set GC_K8S_DOLT_HOST and GC_K8S_DOLT_PORT to an endpoint pods can reach")
+
 // projectedPodDoltEnv adapts the controller projection to a pod-visible Dolt
-// target. Managed-local controller projections intentionally omit GC_DOLT_HOST
-// and use a host-local runtime port; pods translate that blank-host managed
-// shape to the provider-configured in-cluster alias at this adapter edge so
-// agents still consume one GC_DOLT_* connection contract. A managed-local
-// projection whose port the controller withheld, so host-local bd follows the
-// scope's .beads/dolt-server.port mirror (gastownhall/gascity#1656), carries
-// no port either and says so with GC_DOLT_MANAGED_LOCAL=1; a pod cannot read
-// that mirror, so it gets the same alias. Without the marker, an empty host
-// and port means no Dolt target. Explicit GC_DOLT_HOST values are preserved
-// as written.
+// target. configuredHost and configuredPort are the provider's pod Dolt
+// endpoint (GC_K8S_DOLT_HOST/PORT), both empty when the operator configured
+// none.
+//
+// Managed-local controller projections intentionally omit GC_DOLT_HOST and use
+// a host-local runtime port; pods translate that blank-host managed shape to
+// the configured endpoint, or the in-cluster default service when none is
+// configured, at this adapter edge so agents still consume one GC_DOLT_*
+// connection contract. A managed-local projection whose port the controller
+// withheld, so host-local bd follows the scope's .beads/dolt-server.port mirror
+// (gastownhall/gascity#1656), carries no port either and says so with
+// GC_DOLT_MANAGED_LOCAL=1; a pod cannot read that mirror, so it gets the same
+// target.
+//
+// A bd-owned store (proxied-server or direct-local) carries no host and no port
+// either, and says so with GC_DOLT_LOCAL_ONLY=1. Its server listens only on the
+// controller host and no in-cluster service mirrors it, so the pod gets the
+// configured endpoint, and the start fails with ErrPodDoltEndpointUnconfigured
+// when there is none.
+//
+// Without either marker, an empty host and port means no Dolt target. Explicit
+// GC_DOLT_HOST values are preserved as written.
 // BEADS_DOLT_SERVER_HOST/PORT are compatibility mirrors derived from the GC
 // projection, not independent input authorities.
 func controllerLocalDoltHost(host string) bool {
@@ -363,11 +383,12 @@ func controllerLocalDoltHost(host string) bool {
 	}
 }
 
-func projectedPodDoltEnv(cfgEnv map[string]string, managedHost, managedPort string) (map[string]string, error) {
+func projectedPodDoltEnv(cfgEnv map[string]string, configuredHost, configuredPort string) (map[string]string, error) {
 	host := strings.TrimSpace(cfgEnv["GC_DOLT_HOST"])
 	port := strings.TrimSpace(cfgEnv["GC_DOLT_PORT"])
-	managedHost = strings.TrimSpace(managedHost)
-	managedPort = strings.TrimSpace(managedPort)
+	configuredHost = strings.TrimSpace(configuredHost)
+	configuredPort = strings.TrimSpace(configuredPort)
+	managedHost, managedPort := configuredHost, configuredPort
 	if managedHost == "" {
 		managedHost = podManagedDoltHost
 	}
@@ -376,6 +397,12 @@ func projectedPodDoltEnv(cfgEnv map[string]string, managedHost, managedPort stri
 	}
 
 	switch {
+	case host == "" && port == "" && strings.TrimSpace(cfgEnv["GC_DOLT_LOCAL_ONLY"]) == "1":
+		if configuredHost == "" || configuredPort == "" {
+			return nil, ErrPodDoltEndpointUnconfigured
+		}
+		host = configuredHost
+		port = configuredPort
 	case host == "" && port == "" && strings.TrimSpace(cfgEnv["GC_DOLT_MANAGED_LOCAL"]) != "1":
 		return map[string]string{}, nil
 	case host != "" && port == "":
@@ -399,17 +426,18 @@ func projectedPodDoltEnv(cfgEnv map[string]string, managedHost, managedPort stri
 // prefix is empty for the selected store and "GC_K8S_CITY_" for gc init.
 func validateProjectedHostedStoreIdentity(cfgEnv map[string]string, prefix, managedHost, managedPort string) (map[string]string, error) {
 	hostKey, portKey := "GC_DOLT_HOST", "GC_DOLT_PORT"
-	managedLocalKey := "GC_DOLT_MANAGED_LOCAL"
+	managedLocalKey, localOnlyKey := "GC_DOLT_MANAGED_LOCAL", "GC_DOLT_LOCAL_ONLY"
 	projectKey, issuePrefixKey, databaseKey, rootKey := "GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE", "GC_STORE_ROOT"
 	if prefix != "" {
 		hostKey, portKey = prefix+"DOLT_HOST", prefix+"DOLT_PORT"
-		managedLocalKey = prefix + "DOLT_MANAGED_LOCAL"
+		managedLocalKey, localOnlyKey = prefix+"DOLT_MANAGED_LOCAL", prefix+"DOLT_LOCAL_ONLY"
 		projectKey, issuePrefixKey, databaseKey, rootKey = prefix+"BEADS_PROJECT_ID", prefix+"BEADS_PREFIX", prefix+"DOLT_DATABASE", prefix+"STORE_ROOT"
 	}
 	projected, err := projectedPodDoltEnv(map[string]string{
 		"GC_DOLT_HOST":          cfgEnv[hostKey],
 		"GC_DOLT_PORT":          cfgEnv[portKey],
 		"GC_DOLT_MANAGED_LOCAL": cfgEnv[managedLocalKey],
+		"GC_DOLT_LOCAL_ONLY":    cfgEnv[localOnlyKey],
 	}, managedHost, managedPort)
 	if err != nil {
 		return nil, err
@@ -794,20 +822,25 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string, secretEnv []runtime.K8sSecretEnv) ([]corev1.EnvVar, error) {
 	// Start with cfg.Env, removing controller-only vars.
 	// Auth creds (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) intentionally pass through.
-	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
-	// projectedPodDoltEnv rewrites to the in-cluster service.
+	// GC_DOLT_MANAGED_LOCAL and GC_DOLT_LOCAL_ONLY mark a controller-local
+	// target, which projectedPodDoltEnv rewrites to a pod-visible endpoint.
+	// BEADS_DOLT_PROXIED_SERVER and BEADS_PROXIED_SERVER_ROOT_PATH select bd's
+	// controller-local proxy; a pod's bd connects to the projected endpoint.
 	skip := map[string]bool{
-		"GC_BEADS":                 true,
-		"GC_RIG_PROJECTION_MARKER": true,
-		"GC_SESSION":               true,
-		"GC_EVENTS":                true,
-		"GC_K8S_DOLT_HOST":         true,
-		"GC_K8S_DOLT_PORT":         true,
-		"GC_DOLT_HOST":             true,
-		"GC_DOLT_PORT":             true,
-		"GC_DOLT_MANAGED_LOCAL":    true,
-		"BEADS_DOLT_SERVER_HOST":   true,
-		"BEADS_DOLT_SERVER_PORT":   true,
+		"GC_BEADS":                       true,
+		"GC_RIG_PROJECTION_MARKER":       true,
+		"GC_SESSION":                     true,
+		"GC_EVENTS":                      true,
+		"GC_K8S_DOLT_HOST":               true,
+		"GC_K8S_DOLT_PORT":               true,
+		"GC_DOLT_HOST":                   true,
+		"GC_DOLT_PORT":                   true,
+		"GC_DOLT_MANAGED_LOCAL":          true,
+		"GC_DOLT_LOCAL_ONLY":             true,
+		"BEADS_DOLT_PROXIED_SERVER":      true,
+		"BEADS_PROXIED_SERVER_ROOT_PATH": true,
+		"BEADS_DOLT_SERVER_HOST":         true,
+		"BEADS_DOLT_SERVER_PORT":         true,
 		// cfgEnv carries the controller's own CLAUDE_CONFIG_DIR through
 		// ProviderProcessPassthroughEnv. That is a host path, so it must never
 		// reach the pod; the pod default is declared below.
