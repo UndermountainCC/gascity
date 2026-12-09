@@ -445,6 +445,9 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		agentEnv["GC_K8S_CITY_DOLT_HOST"] = cityHost
 		agentEnv["GC_K8S_CITY_DOLT_PORT"] = cityPort
 		agentEnv["GC_K8S_CITY_DOLT_MANAGED_LOCAL"] = strings.TrimSpace(cityBackendEnv["GC_DOLT_MANAGED_LOCAL"])
+		if cityIdentityEnv["GC_DOLT_LOCAL_ONLY"] == "1" {
+			agentEnv["GC_K8S_CITY_DOLT_LOCAL_ONLY"] = "1"
+		}
 	}
 	if rigName != "" {
 		agentEnv["GC_RIG"] = rigName

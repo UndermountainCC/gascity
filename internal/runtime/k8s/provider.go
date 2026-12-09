@@ -62,10 +62,12 @@ const interruptTimeout = 5 * time.Second
 // Eliminates subprocess overhead by making direct API calls over reused
 // HTTP/2 connections. Pod manifests are compatible with gc-session-k8s.
 type Provider struct {
-	ops                k8sOps
-	namespace          string
-	image              string
-	k8sContext         string
+	ops        k8sOps
+	namespace  string
+	image      string
+	k8sContext string
+	// managedServiceHost and managedServicePort are the configured pod Dolt
+	// endpoint (GC_K8S_DOLT_HOST/PORT), both empty when none is configured.
 	managedServiceHost string
 	managedServicePort string
 	cpuRequest         string
@@ -114,10 +116,11 @@ type schedulingFields struct {
 //   - GC_K8S_CPU_LIMIT, GC_K8S_MEM_LIMIT — resource limits
 //   - GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP — optional pod identity overrides
 //
-// The in-cluster Dolt service alias defaults to the provider defaults
-// (dolt.gc.svc.cluster.local:3307). Pods receive projected GC_DOLT_* env;
-// GC_K8S_DOLT_* remains a deprecated compatibility input for the provider-
-// managed in-cluster alias only.
+// GC_K8S_DOLT_HOST and GC_K8S_DOLT_PORT configure the Dolt endpoint pods
+// use in place of a controller-local server. A gc-managed target falls back to
+// the in-cluster default (dolt.gc.svc.cluster.local:3307) when they are unset;
+// a bd-owned proxied-server or direct-local store requires them. Pods receive
+// projected GC_DOLT_* env, never GC_K8S_DOLT_* itself.
 //
 // Uses rest.InClusterConfig() when running in a pod, falls back to
 // clientcmd.BuildConfigFromFlags() for local development.
@@ -1868,12 +1871,16 @@ func buildRESTConfig(k8sContext string) (*rest.Config, error) {
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
 }
 
+// managedServiceAlias returns the pod Dolt endpoint the operator configured
+// with GC_K8S_DOLT_HOST and GC_K8S_DOLT_PORT, both empty when neither is set.
+// projectedPodDoltEnv applies the in-cluster default for gc-managed targets,
+// so an unset endpoint stays distinguishable from a configured one.
 func managedServiceAlias() (string, string, error) {
 	host := strings.TrimSpace(os.Getenv("GC_K8S_DOLT_HOST"))
 	port := strings.TrimSpace(os.Getenv("GC_K8S_DOLT_PORT"))
 	switch {
 	case host == "" && port == "":
-		return podManagedDoltHost, podManagedDoltPort, nil
+		return "", "", nil
 	case host == "" || port == "":
 		return "", "", fmt.Errorf("requires both GC_K8S_DOLT_HOST and GC_K8S_DOLT_PORT when either is set")
 	default:
