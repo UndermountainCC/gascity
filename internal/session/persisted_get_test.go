@@ -45,18 +45,30 @@ func TestGetPersistedIsGetWithoutRuntimeOverlay(t *testing.T) {
 		meta      map[string]string
 		getProbes map[string]int
 	}{
-		{name: "running active", meta: map[string]string{"session_name": "s-running", "state": "active", "provider": "claude"},
-			getProbes: map[string]int{"IsRunning": 1, "IsAttached": 1, "GetLastActivity": 1}},
-		{name: "stale active", meta: map[string]string{"session_name": "s-gone", "state": "active", "provider": "claude"},
-			getProbes: map[string]int{"IsRunning": 1}},
-		{name: "asleep", meta: map[string]string{"session_name": "s-running", "state": "asleep", "provider": "claude"},
-			getProbes: map[string]int{}},
-		{name: "suspended", meta: map[string]string{"session_name": "s-running", "state": "suspended", "provider": "claude"},
-			getProbes: map[string]int{}},
-		{name: "closed", status: "closed", meta: map[string]string{"session_name": "s-running", "state": "active", "provider": "claude"},
-			getProbes: map[string]int{}},
-		{name: "tmux transport metadata", meta: map[string]string{"session_name": "s-running", "state": "active", "provider": "claude", "transport": "tmux"},
-			getProbes: map[string]int{"IsRunning": 1, "IsAttached": 1, "GetLastActivity": 1}},
+		{
+			name: "running active", meta: map[string]string{"session_name": "s-running", "state": "active", "provider": "claude"},
+			getProbes: map[string]int{"IsRunning": 1, "IsAttached": 1, "GetLastActivity": 1},
+		},
+		{
+			name: "stale active", meta: map[string]string{"session_name": "s-gone", "state": "active", "provider": "claude"},
+			getProbes: map[string]int{"IsRunning": 1},
+		},
+		{
+			name: "asleep", meta: map[string]string{"session_name": "s-running", "state": "asleep", "provider": "claude"},
+			getProbes: map[string]int{},
+		},
+		{
+			name: "suspended", meta: map[string]string{"session_name": "s-running", "state": "suspended", "provider": "claude"},
+			getProbes: map[string]int{},
+		},
+		{
+			name: "closed", status: "closed", meta: map[string]string{"session_name": "s-running", "state": "active", "provider": "claude"},
+			getProbes: map[string]int{},
+		},
+		{
+			name: "tmux transport metadata", meta: map[string]string{"session_name": "s-running", "state": "active", "provider": "claude", "transport": "tmux"},
+			getProbes: map[string]int{"IsRunning": 1, "IsAttached": 1, "GetLastActivity": 1},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			created, err := store.Create(beads.Bead{Type: BeadType, Labels: []string{LabelSession}, Metadata: tc.meta})
