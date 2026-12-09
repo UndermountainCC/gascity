@@ -117,6 +117,9 @@ func TestRoutedWakeOfOnDemandSingletonKeepsAdoptedPoolRow(t *testing.T) {
 		t.Fatalf("the stopped adopted row was closed (close_reason=%q)\nstderr:\n%s", got.Metadata["close_reason"], stderr.String())
 	}
 	adoptedProbeOnlyOpenRow(t, store, "after the stop")
+	if sp.IsRunning(sessionName) {
+		t.Fatalf("test premise broken: %q restarted with no demand, so the routed wake below would prove nothing", sessionName)
+	}
 
 	// The next routed work wakes the same row; no second instance is minted.
 	adoptedProbeRoutedWork(t, store)
