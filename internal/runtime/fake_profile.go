@@ -148,7 +148,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileHerdr:
 		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
-		return k8sProfile{core, b, b, b, b, timed, sharedListingTrait{}}
+		return k8sProfile{core, b, b, b, b, timed, sharedListingTrait{}, observationScopeTrait{}}
 	case ProfileExec, ProfileExecV2:
 		return execProfile{core, b, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
 	case ProfileSSH:
@@ -162,13 +162,16 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 // The fixed traits a backend reports.
 type (
 	sleepTrait         struct{ c SessionSleepCapability }
-	freshTrait         struct{}                  // acp and subprocess probe their control socket on every read
-	sidecarTrait       struct{}                  // acp and subprocess keep identity in a local sidecar
-	transportTrait     struct{}                  // acp's
-	sharedListingTrait struct{}                  // k8s lists every gc-agent pod in its namespace
-	probeBudgetTrait   struct{ d time.Duration } // exec's idle-proof budget: zero without the idle boundary, which the profile does not declare
-	turnInterruptTrait struct{ m TurnInterruptMode }
-	steerTrait         struct{ m SteerMode }
+	freshTrait         struct{} // acp and subprocess probe their control socket on every read
+	sidecarTrait       struct{} // acp and subprocess keep identity in a local sidecar
+	transportTrait     struct{} // acp's
+	sharedListingTrait struct{} // k8s lists every gc-agent pod in its namespace
+	// observationScopeTrait is k8s's observation scope: the fake reads
+	// directly, so its scope keeps nothing.
+	observationScopeTrait struct{}
+	probeBudgetTrait      struct{ d time.Duration } // exec's idle-proof budget: zero without the idle boundary, which the profile does not declare
+	turnInterruptTrait    struct{ m TurnInterruptMode }
+	steerTrait            struct{ m SteerMode }
 	// localTranscriptTrait is tmux's, acp's, subprocess's and herdr's: the
 	// agent runs on this host.
 	localTranscriptTrait struct{}
@@ -188,6 +191,10 @@ func (t steerTrait) SteerMode(string) SteerMode { return t.m }
 func (t probeBudgetTrait) IdleProbeBudget() time.Duration { return t.d }
 
 func (freshTrait) LivenessReadsFresh() bool { return true }
+
+func (observationScopeTrait) OpenObservationScope() func() { return func() {} }
+
+func (observationScopeTrait) ForgetObservation(string) {}
 
 func (localTranscriptTrait) LocalTranscripts() bool { return true }
 
@@ -332,6 +339,7 @@ type (
 		LivenessObserverWithError
 		sleepTrait
 		sharedListingTrait
+		observationScopeTrait
 	}
 	execProfile struct {
 		Provider

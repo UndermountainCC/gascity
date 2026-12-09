@@ -38,6 +38,7 @@ var unforwarded = map[string]map[string]struct{ Class, Reason, Bead string }{
 		"V2ReadinessReporter":          {"deliberate", "v2 readiness is a leaf's handshake, judged per leaf (PAR-EXEC C0.8 walks inventoryLeaves)", ""},
 		"SharedListing":                {"deliberate", "runtime.ListRunningShared walks Backends to every leaf (gc stop's confirmation, cmd/gc/cmd_stop.go)", ""},
 		"TmuxSubtreeFence":             {"deliberate", "the composite's own scan reports only the PIDs its fencing default leaf reports (runtime.FindRuntimesAcross)", ""},
+		"ObservationScopeProvider":     {"deliberate", "runtime.OpenObservationScope walks Backends to every leaf, and runtime.ForgetObservation follows the session's route (runtime.ResolveBackend)", ""},
 	},
 	"hybrid": {
 		"BackgroundWorkObserver":       {"deliberate", "as auto's", ""},
@@ -63,6 +64,7 @@ var unforwarded = map[string]map[string]struct{ Class, Reason, Bead string }{
 		"FreshLivenessObserver":        {"deliberate", "hybrid's read is its leaves' cached one, so a hop through it proves absence only by its attested listing (cmd/gc/reconcile_effect_runtime.go unlistedElsewhere)", ""},
 		"TransportCapabilityProvider":  {"deliberate", "hybrid's default tmux and k8s legs and a herdr leg ([session.hybrid], cmd/gc/providers.go newHybridProvider) lack it; an acp leg's is not forwarded", ""},
 		"TmuxSubtreeFence":             {"deliberate", "hybrid scans its local leaf alone, whose own scan applies the leaf's fence", ""},
+		"ObservationScopeProvider":     {"deliberate", "as auto's", ""},
 	},
 }
 

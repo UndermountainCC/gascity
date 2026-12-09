@@ -33,6 +33,7 @@ var (
 	_ runtime.RelaunchProvider            = (*seamBackedProvider)(nil)
 	_ runtime.ListingAttestation          = (*seamBackedProvider)(nil)
 	_ runtime.SharedListing               = (*seamBackedProvider)(nil)
+	_ runtime.ObservationScopeProvider    = (*seamBackedProvider)(nil)
 )
 
 // NewSeamBacked constructs a k8s provider served through the seams.
@@ -126,6 +127,19 @@ func (s *seamBackedProvider) ListRunningComplete() bool {
 // ListRunningShared passes the underlying provider's shared listing through.
 func (s *seamBackedProvider) ListRunningShared() bool {
 	return s.raw.ListRunningShared()
+}
+
+// OpenObservationScope passes through to the underlying provider's
+// observation scope: the reads it serves (IsRunning, ObserveLivenessWithError,
+// IsAttached(WithError), GetLastActivity, GetMeta) all reach the raw provider
+// from here.
+func (s *seamBackedProvider) OpenObservationScope() (closeScope func()) {
+	return s.raw.OpenObservationScope()
+}
+
+// ForgetObservation passes through to the underlying provider.
+func (s *seamBackedProvider) ForgetObservation(name string) {
+	s.raw.ForgetObservation(name)
 }
 
 // Option configures a provider NewSeamBacked builds.
