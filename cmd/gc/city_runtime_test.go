@@ -9020,7 +9020,7 @@ func TestStopReadsUnlistedSessionsWithOneProbeEach(t *testing.T) {
 			// boundary's own reads of the session it interrupts.
 			// unlistedSessionSet reads nothing more, because the sweep handed
 			// both names on as known.
-			want := append([]string{"IsRunning"}, "IsRunning", "IsRunning", "IsAttached", "GetLastActivity", "IsRunning", "IsRunning", "IsRunning")
+			want := append([]string{"IsRunning"}, "IsRunning", "IsAttached", "GetLastActivity", "IsRunning", "IsRunning")
 			if got := sp.callsBefore(name); !slices.Equal(got, want) {
 				t.Errorf("%s: reads before its interrupt = %v, want %v (the sweep's probe, then the worker boundary's reads)", name, got, want)
 			}
