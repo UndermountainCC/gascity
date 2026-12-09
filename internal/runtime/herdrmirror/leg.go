@@ -113,3 +113,21 @@ func (l *Leg) ObserveLivenessWithError(name string, processNames []string) (runt
 func (l *Leg) IsAttachedWithError(name string) (bool, error) {
 	return l.inner.IsAttachedWithError(name)
 }
+
+// OpenObservationScope forwards to the leaf when it keeps observation scopes
+// ([runtime.ObservationScopeProvider]); otherwise there is nothing to open.
+func (l *Leg) OpenObservationScope() (closeScope func()) {
+	if scoped, ok := l.inner.(runtime.ObservationScopeProvider); ok {
+		return scoped.OpenObservationScope()
+	}
+	return func() {}
+}
+
+// ForgetObservation forwards to the leaf when it keeps observation scopes.
+func (l *Leg) ForgetObservation(name string) {
+	if scoped, ok := l.inner.(runtime.ObservationScopeProvider); ok {
+		scoped.ForgetObservation(name)
+	}
+}
+
+var _ runtime.ObservationScopeProvider = (*Leg)(nil)
