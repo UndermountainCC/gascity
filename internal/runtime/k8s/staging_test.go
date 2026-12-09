@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -92,8 +93,8 @@ func TestTarDirSkippingExactSubtree(t *testing.T) {
 	}
 
 	var archive bytes.Buffer
-	if err := tarDirSkippingWithWalkComplete(city, filepath.Join("rigs", "team"), &archive, nil); err != nil {
-		t.Fatalf("tarDirSkippingWithWalkComplete: %v", err)
+	if _, err := tarDirWithSkip(city, skipExactSubtree(nil, filepath.Join("rigs", "team")), &archive, nil); err != nil {
+		t.Fatalf("tarDirWithSkip: %v", err)
 	}
 	var entries []string
 	tr := tar.NewReader(&archive)
@@ -589,7 +590,7 @@ func TestInitCityInPodSkipsSuccessfullyStagedNestedWorkDir(t *testing.T) {
 	}
 
 	cityOps := newCapturingStageOps()
-	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil); err != nil {
+	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil, io.Discard); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
 	for _, skipped := range []string{"/tmp/city-src/rigs/team/active.txt", "/tmp/city-src/rigs/team/nested/task.txt"} {
@@ -603,6 +604,215 @@ func TestInitCityInPodSkipsSuccessfullyStagedNestedWorkDir(t *testing.T) {
 	} {
 		if got := cityOps.files[path]; got != want {
 			t.Errorf("city template file %q = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// writeTestTree writes each slash-separated relative path under root with its
+// content.
+func writeTestTree(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		file := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// assertPodEntries checks that no streamed entry equals or lies under an
+// excluded path, and that every kept path was streamed with its content.
+func assertPodEntries(t *testing.T, ops *capturingStageOps, excluded []string, kept map[string]string) {
+	t.Helper()
+	for _, entry := range ops.entries {
+		for _, ex := range excluded {
+			if entry == ex || strings.HasPrefix(entry, ex+"/") {
+				t.Errorf("pod copy streamed excluded entry %q (rule %q)", entry, ex)
+			}
+		}
+	}
+	for path, want := range kept {
+		if got, ok := ops.files[path]; !ok || got != want {
+			t.Errorf("pod copy file %q = %q (present %v), want %q", path, got, ok, want)
+		}
+	}
+}
+
+// The city template copy never carries Dolt server state (data dirs, logs,
+// the grant store), bd backups, or the controller's .gc runtime state, and
+// still carries the config gc init --from and the pod's stores need.
+func TestInitCityInPodLeavesOutDoltAndRuntimeState(t *testing.T) {
+	city := t.TempDir()
+	writeTestTree(t, city, map[string]string{
+		// Excluded: city store Dolt server state.
+		".beads/dolt/.doltcfg/privileges.db":    "grant store",
+		".beads/dolt/hq/.dolt/noms/abc123":      "noms chunk",
+		".beads/dolt/hq/.dolt/noms/manifest":    "noms manifest",
+		".beads/dolt/proxy.log":                 "proxy log",
+		".beads/dolt/server.log":                "server log",
+		".beads/dolt/config.yaml":               "server config",
+		"rigs/team/.beads/dolt/.doltcfg/x.db":   "rig grant store",
+		"rigs/team/.beads/dolt/rt/.dolt/noms/a": "rig noms",
+		// Excluded: bd backups and Dolt global config.
+		".dolt-backup/hq/manifest": "backup",
+		".dolt/config_global.json": "dolt global config",
+		// Excluded: controller runtime state under .gc.
+		".gc/runtime/session-reconciler/trace-0001.jsonl": "trace",
+		".gc/events.jsonl":                "events",
+		".gc/events.jsonl.archive-1-2.gz": "archived events",
+		".gc/usage.jsonl":                 "usage",
+		".gc/services/api/service.log":    "service log",
+		".gc/agents/mayor/state.json":     "agent state",
+		".gc/session-name-locks/x.lock":   "lock",
+		".gc/settings.json":               "settings",
+		".gc/zz-later-state/file":         "state sorting after kept entries",
+		// Kept: city config.
+		"city.toml":                "[workspace]\n",
+		"pack.toml":                "[pack]\n",
+		"agents/worker/agent.toml": "agent",
+		"formulas/f.toml":          "formula",
+		// Kept: store config, including names that only look like Dolt state.
+		".beads/metadata.json":           "metadata",
+		".beads/config.yaml":             "bd config",
+		".beads/identity.toml":           "identity",
+		".beads/dolt-backup.json":        "backup registration",
+		".beads/dolt.gate.lock":          "",
+		"rigs/team/.beads/metadata.json": "rig metadata",
+		"rigs/team/src/main.go":          "package main",
+		"rigs/team/doltish/dolt/file":    "not under .beads",
+		// Kept: .gc config that loading the template's city.toml can read.
+		".gc/cache/packs/p/pack.toml":    "cached pack",
+		".gc/cache/includes/i/city.toml": "cached include",
+		".gc/system/packs/s/pack.toml":   "system pack",
+		".gc/site.toml":                  "site binding",
+	})
+
+	ops := newCapturingStageOps()
+	var log bytes.Buffer
+	if err := initCityInPod(context.Background(), ops, "pod", city, "", nil, &log); err != nil {
+		t.Fatalf("initCityInPod: %v", err)
+	}
+
+	const dst = "/tmp/city-src/"
+	excluded := []string{
+		dst + ".beads/dolt",
+		dst + "rigs/team/.beads/dolt",
+		dst + ".dolt-backup",
+		dst + ".dolt",
+		dst + ".gc/runtime",
+		dst + ".gc/events.jsonl",
+		dst + ".gc/events.jsonl.archive-1-2.gz",
+		dst + ".gc/usage.jsonl",
+		dst + ".gc/services",
+		dst + ".gc/agents",
+		dst + ".gc/session-name-locks",
+		dst + ".gc/settings.json",
+		dst + ".gc/zz-later-state",
+	}
+	kept := map[string]string{
+		dst + "city.toml":                      "[workspace]\n",
+		dst + "pack.toml":                      "[pack]\n",
+		dst + "agents/worker/agent.toml":       "agent",
+		dst + "formulas/f.toml":                "formula",
+		dst + ".beads/metadata.json":           "metadata",
+		dst + ".beads/config.yaml":             "bd config",
+		dst + ".beads/identity.toml":           "identity",
+		dst + ".beads/dolt-backup.json":        "backup registration",
+		dst + ".beads/dolt.gate.lock":          "",
+		dst + "rigs/team/.beads/metadata.json": "rig metadata",
+		dst + "rigs/team/src/main.go":          "package main",
+		dst + "rigs/team/doltish/dolt/file":    "not under .beads",
+		dst + ".gc/cache/packs/p/pack.toml":    "cached pack",
+		dst + ".gc/cache/includes/i/city.toml": "cached include",
+		dst + ".gc/system/packs/s/pack.toml":   "system pack",
+		dst + ".gc/site.toml":                  "site binding",
+	}
+	assertPodEntries(t, ops, excluded, kept)
+
+	// One payload line per start, naming entries and bytes.
+	line := strings.TrimSpace(log.String())
+	if strings.Count(line, "\n") != 0 || !strings.Contains(line, "copied city template "+city+" to pod pod:/tmp/city-src") {
+		t.Fatalf("payload log = %q, want one copied-city-template line", log.String())
+	}
+	wantEntries := fmt.Sprintf(": %d entries, ", len(ops.entries))
+	if !strings.Contains(line, wantEntries) || !strings.Contains(line, " bytes in ") {
+		t.Fatalf("payload log = %q, want %q and a byte count", line, wantEntries)
+	}
+}
+
+// A workdir streamed by stageFiles never carries a rig store's Dolt server
+// state, and keeps the store files initBeadsInPod reads.
+func TestStageFilesWorkDirCopyLeavesOutDoltState(t *testing.T) {
+	workDir := t.TempDir()
+	writeTestTree(t, workDir, map[string]string{
+		".beads/dolt/.doltcfg/privileges.db": "grant store",
+		".beads/dolt/rt/.dolt/noms/abc":      "noms",
+		".beads/dolt/sql-server.log":         "server log",
+		".beads/metadata.json":               "metadata",
+		".beads/config.yaml":                 "bd config",
+		".beads/identity.toml":               "identity",
+		"src/main.go":                        "package main",
+	})
+
+	ops := newCapturingStageOps()
+	staged, err := stageFiles(context.Background(), ops, "pod", runtime.Config{WorkDir: workDir}, "", io.Discard)
+	if err != nil {
+		t.Fatalf("stageFiles: %v", err)
+	}
+	if !staged {
+		t.Fatal("workdir copy did not complete")
+	}
+	podWorkDir := projectedPodWorkDirForCity(controllerCityPath(nil), workDir)
+	assertPodEntries(t, ops,
+		[]string{path.Join(podWorkDir, ".beads/dolt")},
+		map[string]string{
+			path.Join(podWorkDir, ".beads/metadata.json"): "metadata",
+			path.Join(podWorkDir, ".beads/config.yaml"):   "bd config",
+			path.Join(podWorkDir, ".beads/identity.toml"): "identity",
+			path.Join(podWorkDir, "src/main.go"):          "package main",
+		})
+}
+
+func TestPodCopySkipRules(t *testing.T) {
+	tests := []struct {
+		rel       string
+		isDir     bool
+		doltState bool
+		cityTmpl  bool
+	}{
+		{rel: ".beads/dolt", isDir: true, doltState: true, cityTmpl: true},
+		{rel: "rigs/a/.beads/dolt", isDir: true, doltState: true, cityTmpl: true},
+		{rel: ".beads/dolt/.doltcfg/privileges.db", doltState: true, cityTmpl: true},
+		{rel: ".beads", isDir: true},
+		{rel: ".beads/dolt-backup.json"},
+		{rel: ".beads/dolt.gate.lock"},
+		{rel: ".beads/metadata.json"},
+		{rel: "dolt", isDir: true},
+		{rel: "src/.beadsdolt", isDir: true},
+		{rel: ".dolt-backup", isDir: true, cityTmpl: true},
+		{rel: ".dolt", isDir: true, cityTmpl: true},
+		{rel: "rigs/a/.dolt", isDir: true},
+		{rel: ".gc", isDir: true},
+		{rel: ".gc/runtime", isDir: true, cityTmpl: true},
+		{rel: ".gc/events.jsonl", cityTmpl: true},
+		{rel: ".gc/cache", isDir: true},
+		{rel: ".gc/cache/packs/p/pack.toml"},
+		{rel: ".gc/cachex", isDir: true, cityTmpl: true},
+		{rel: ".gc/system/packs", isDir: true},
+		{rel: ".gc/site.toml"},
+		{rel: ".gc/site.toml.bak", cityTmpl: true},
+		{rel: "rigs/a/.gc/runtime", isDir: true},
+	}
+	for _, tc := range tests {
+		rel := filepath.FromSlash(tc.rel)
+		if got := skipPodDoltState(rel, tc.isDir); got != tc.doltState {
+			t.Errorf("skipPodDoltState(%q) = %v, want %v", tc.rel, got, tc.doltState)
+		}
+		if got := skipCityTemplateState(rel, tc.isDir); got != tc.cityTmpl {
+			t.Errorf("skipCityTemplateState(%q) = %v, want %v", tc.rel, got, tc.cityTmpl)
 		}
 	}
 }
@@ -630,7 +840,7 @@ func TestInitCityInPodKeepsUnstagedWorkDirInTemplate(t *testing.T) {
 	}
 
 	cityOps := newCapturingStageOps()
-	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil); err != nil {
+	if err := initCityInPod(context.Background(), cityOps, "pod", city, skipRel, nil, io.Discard); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
 	if got := cityOps.files["/tmp/city-src/rigs/team"]; got != "unstaged workdir" {
@@ -728,6 +938,9 @@ func TestWaitForExecReadyReturnsContextCancellationDuringDelay(t *testing.T) {
 
 type capturingStageOps struct {
 	files map[string]string
+	// entries lists every streamed tar entry, directories included, as its
+	// pod path.
+	entries []string
 }
 
 func newCapturingStageOps() *capturingStageOps {
@@ -776,6 +989,7 @@ func (o *capturingStageOps) execInPod(_ context.Context, _, _ string, cmd []stri
 			if err != nil {
 				return "", err
 			}
+			o.entries = append(o.entries, path.Join(dstDir, hdr.Name))
 			if hdr.FileInfo().IsDir() {
 				continue
 			}
