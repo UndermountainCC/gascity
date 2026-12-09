@@ -87,6 +87,7 @@ type Provider struct {
 	secretMounts       []runtime.K8sSecretMount
 	postStartSettle    time.Duration      // settle time before post-start liveness check
 	stderr             io.Writer          // warning output (default os.Stderr)
+	info               io.Writer          // informational output, such as the city template payload (default os.Stderr; nil drops it)
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	scope              observationScope   // batched reads inside an open observation scope (observation_scope.go)
@@ -183,6 +184,7 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		podSecurity:        podSecurity,
 		postStartSettle:    3 * time.Second,
 		stderr:             os.Stderr,
+		info:               os.Stderr,
 		nodeSelector:       scheduling.nodeSelector,
 		tolerations:        scheduling.tolerations,
 		affinity:           scheduling.affinity,
@@ -398,7 +400,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		// Initialize the city inside the pod.
 		if ctrlCity != "" {
 			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
-			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity); err != nil {
+			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity, p.info); err != nil {
 				cleanup("City initialization failed")
 				return fmt.Errorf("initializing City in pod for session %q: %w", name, err)
 			}
@@ -1458,8 +1460,16 @@ func resolvePodHostedDoltIdentity(env map[string]string, prefix, managedHost, ma
 	}, nil
 }
 
-// initCityInPod copies the city directory and runs gc init inside the pod.
-func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity) error {
+// initCityInPod copies the city directory as a template and runs gc init
+// inside the pod. The copy leaves out the exact city-relative subtree skipRel
+// and what skipCityTemplateState selects: Dolt server state, bd backups, and
+// the controller's .gc runtime state. It writes the streamed payload size to
+// log once per call.
+func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity, log io.Writer) error {
+	normalizedSkipRel, err := validateSkipRel(skipRel)
+	if err != nil {
+		return err
+	}
 	// Streaming may leave a partial directory if the source or pod exec fails.
 	// Use a bounded cleanup context even when the caller has been canceled.
 	defer func() {
@@ -1468,8 +1478,17 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 		_, _ = ops.execInPod(cleanupCtx, podName, AgentContainer, []string{"rm", "-rf", "/tmp/city-src"}, nil)
 	}()
 
-	// Copy the city directory into the pod, including its current .gc state.
-	if err := copyDirToPodSkipping(ctx, ops, podName, AgentContainer, ctrlCity, "/tmp/city-src", skipRel); err != nil {
+	started := time.Now()
+	stats, err := copyDirToPodInternal(ctx, ops, podName, AgentContainer, ctrlCity, "/tmp/city-src", skipExactSubtree(skipCityTemplateState, normalizedSkipRel))
+	if log != nil {
+		outcome := "copied"
+		if err != nil {
+			outcome = "failed copying"
+		}
+		fmt.Fprintf(log, "gc: k8s: %s city template %s to pod %s:/tmp/city-src: %d entries, %d bytes in %s\n", //nolint:errcheck // best-effort log
+			outcome, ctrlCity, podName, stats.Entries, stats.Bytes, time.Since(started).Round(time.Millisecond))
+	}
+	if err != nil {
 		return err
 	}
 	if err := writePodCityPrefix(ctx, ops, podName, identity); err != nil {
@@ -1498,8 +1517,7 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 		)
 	}
 	args = append(args, "--no-start", "--skip-provider-readiness")
-	_, err := ops.execInPod(ctx, podName, AgentContainer, args, nil)
-	if err != nil {
+	if _, err := ops.execInPod(ctx, podName, AgentContainer, args, nil); err != nil {
 		return err
 	}
 	return nil
