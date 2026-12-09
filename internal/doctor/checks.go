@@ -642,7 +642,14 @@ func (c *ZombieSessionsCheck) Fix(ctx *CheckContext) error {
 			continue
 		}
 		sn := agent.SessionNameFor(c.cityName, a.QualifiedName(), c.sessionTemplate)
-		if c.sp.IsRunning(sn) && !c.sp.ProcessAlive(sn, a.ProcessNames) {
+		// The error-bearing read keeps a failed observation (a k8s API or
+		// pod-exec error) apart from a dead agent process: an unknown is
+		// not a zombie, and stopping it would kill a live session.
+		live, err := runtime.ObserveLivenessWithError(c.sp, sn, a.ProcessNames)
+		if err != nil {
+			continue
+		}
+		if live.Running && !live.Alive {
 			if err := runtime.StopForCleanup(c.sp, sn); err != nil {
 				return fmt.Errorf("killing zombie session %q: %w", sn, err)
 			}

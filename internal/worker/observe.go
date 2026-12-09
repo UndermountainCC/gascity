@@ -37,13 +37,17 @@ func ObserveHandle(ctx context.Context, h LiveObservationHandle) (LiveObservatio
 }
 
 // LiveObservation reports runtime presence and attachment metadata for a
-// bead-backed session handle.
+// bead-backed session handle. It reads the persisted session (no runtime
+// overlay) and then probes the runtime once: the enriched Get's own liveness,
+// attachment and activity probes would repeat the ones below, and the fields
+// read from the Info here (ID, SessionName, a suspended State) are ones the
+// overlay never changes.
 func (h *SessionHandle) LiveObservation(_ context.Context) (LiveObservation, error) {
 	id := h.currentSessionID()
 	if id == "" {
 		return LiveObservation{}, nil
 	}
-	info, err := h.manager.Get(id)
+	info, err := h.manager.GetPersisted(id)
 	if err != nil {
 		return LiveObservation{}, err
 	}

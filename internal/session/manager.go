@@ -726,9 +726,6 @@ func (m *Manager) transportForBead(b beads.Bead, sessName string) (string, bool)
 			return transport, true
 		}
 	}
-	if m.sp != nil && m.sp.IsRunning(sessName) {
-		return "", false
-	}
 	return "", false
 }
 
@@ -759,9 +756,6 @@ func (m *Manager) transportForInfo(info Info) (string, bool) {
 		if transport != "" {
 			return transport, true
 		}
-	}
-	if m.sp != nil && m.sp.IsRunning(info.SessionName) {
-		return "", false
 	}
 	return "", false
 }
@@ -1824,8 +1818,8 @@ func (m *Manager) updateWakeStamp(id string, next func(current string) (string, 
 // unconfirmed missing-server answer, such as a live server whose socket file
 // was deleted, still fails the stop.
 //
-// A Stop failure is suppressed ONLY when the runtime did not report a live
-// process beforehand (historical Suspend semantics: cleanup of an already-dead
+// A Stop failure is suppressed ONLY when the runtime was confirmed not live
+// beforehand: IsRunning false and no failed error-bearing observation (historical Suspend semantics: cleanup of an already-dead
 // session is best-effort). A failure to tear down a runtime that WAS live is
 // reported: callers treat a nil return as "the seat stopped" — stopTargetsBounded
 // prints "Stopped agent", counts it, and records SessionStopped — so swallowing
@@ -1837,6 +1831,13 @@ func (m *Manager) tearDownRuntimeForSuspend(sessName string) error {
 		return nil
 	}
 	running := m.sp.IsRunning(sessName)
+	if !running {
+		// A remote provider's IsRunning answers false when it cannot look (a
+		// k8s API outage). Only a confirmed absence may excuse a failed stop.
+		if _, obsErr := runtime.ObserveLivenessWithError(m.sp, sessName, nil); obsErr != nil && !errors.Is(obsErr, runtime.ErrSessionNotFound) {
+			running = true
+		}
+	}
 	err := runtime.StopForCleanup(m.sp, sessName)
 	if err != nil && !running {
 		err = nil
@@ -2376,6 +2377,36 @@ func (m *Manager) Get(id string) (Info, error) {
 		return Info{}, err
 	}
 	return m.infoFromBead(b), nil
+}
+
+// GetPersisted returns a single session's persisted Info: Get without the
+// live runtime overlay (EnrichInfo), so it makes no runtime probe. Like Get it
+// loads the session bead (allowing closed sessions), applies the read-path
+// empty-type heal and registers an ACP route for an ACP session, so probes made
+// afterwards reach the backend serving it. EnrichInfo(GetPersisted(id)) is
+// Get(id).
+func (m *Manager) GetPersisted(id string) (Info, error) {
+	b, _, err := m.loadSessionBead(id, true)
+	if err != nil {
+		return Info{}, err
+	}
+	return infoFromPersistedBead(b), nil
+}
+
+// InteractionUnsupported reports, without any runtime I/O, that the backend
+// serving sessName has no structured interactions, so Pending and
+// PendingByName would answer supported=false for it. It follows composite
+// providers (auto, hybrid) to the backend their Pending dispatches to, as
+// runtime.ResolveBackend does; a session whose backend may support them
+// reports false. Resolve the session (Get, GetPersisted) first, so an ACP
+// session's route is registered before the check reads it.
+func (m *Manager) InteractionUnsupported(sessName string) bool {
+	if _, ok := m.sp.(runtime.InteractionProvider); !ok {
+		return true
+	}
+	leaf, _, _ := runtime.ResolveBackend(m.sp, sessName)
+	_, ok := leaf.(runtime.InteractionProvider)
+	return !ok
 }
 
 // ObserveRuntimeForInfo reports live provider state for a session whose Info

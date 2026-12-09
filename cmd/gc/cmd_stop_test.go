@@ -3154,11 +3154,12 @@ func (p *sweepCountingProvider) stopCounts() map[string]int {
 // observed too. Each name is stopped by one pass only.
 //
 // The counts are every IsRunning read the stop makes of each name:
-//   - probe (configured): the reads of its worker observation and of its stop
-//     through the worker boundary: 9, or 13 with a grace window (the interrupt
-//     pass, the poll and pass 2).
-//   - a swept name: the sweep (1), the stop's reads through the worker boundary
-//     (3), then with a grace window the poll and pass 2 (2 more).
+//   - probe (configured): the reads of its worker observation (the handle's
+//     record and one runtime probe) and of its stop through the worker
+//     boundary: 3, or 7 with a grace window (the interrupt pass, the poll and
+//     pass 2).
+//   - a swept name: the sweep (1), the stop's read through the worker boundary
+//     (1), then with a grace window the poll and pass 2 (2 more).
 //   - a listed name: the stop's reads through the worker boundary only.
 //
 // Any extra read before an interrupt (the sweep probing a configured or listed
@@ -3172,16 +3173,16 @@ func TestCmdStopBodyReadsSweptSessionsOnce(t *testing.T) {
 		{
 			name: "blind",
 			want: map[string]map[string]int{
-				"0s": {"probe": 9, "idler-1": 4, "idler-2": 4, "idler-asleep": 1},
-				"1s": {"probe": 13, "idler-1": 6, "idler-2": 6, "idler-asleep": 1},
+				"0s": {"probe": 3, "idler-1": 2, "idler-2": 2, "idler-asleep": 1},
+				"1s": {"probe": 7, "idler-1": 4, "idler-2": 4, "idler-asleep": 1},
 			},
 		},
 		{
 			name:   "listing shows idler-2",
 			listed: []string{"idler-2"},
 			want: map[string]map[string]int{
-				"0s": {"probe": 9, "idler-1": 4, "idler-2": 3, "idler-asleep": 1},
-				"1s": {"probe": 13, "idler-1": 6, "idler-2": 3, "idler-asleep": 1},
+				"0s": {"probe": 3, "idler-1": 2, "idler-2": 1, "idler-asleep": 1},
+				"1s": {"probe": 7, "idler-1": 4, "idler-2": 1, "idler-asleep": 1},
 			},
 		},
 	} {
