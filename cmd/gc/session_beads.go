@@ -3219,8 +3219,11 @@ func reapStaleSessionBeads(
 		if isNamedSessionInfo(info) || session.HasStartedManualConversation(info) {
 			continue
 		}
-		// Session is alive — nothing to reap.
-		if sp.IsRunning(sn) {
+		// Session is alive, or its liveness cannot be told — nothing to reap.
+		if stopped, err := runtimeConfirmedStopped(sp, sn); err != nil {
+			noteLivenessDeferral(stderr, sn, "stale-creating reap", "session beads: deferring stale-creating reap of %s: runtime %q liveness unknown: %v\n", info.ID, sn, err)
+			continue
+		} else if !stopped {
 			continue
 		}
 		// A claimless creating row with PreWake's in-flight marker
@@ -4228,11 +4231,89 @@ func closeSeatIfRuntimeStopped(store beads.Store, sw *SeatWork, sp runtime.Provi
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	if name := strings.TrimSpace(info.SessionNameMetadata); name != "" && sp != nil && sp.IsRunning(name) {
-		fmt.Fprintf(stderr, "session work guard: declining to close %s: runtime %q is still running\n", info.ID, name) //nolint:errcheck
-		return false
+	if name := strings.TrimSpace(info.SessionNameMetadata); name != "" && sp != nil {
+		stopped, err := runtimeConfirmedStopped(sp, name)
+		if err != nil {
+			noteLivenessDeferral(stderr, name, "close "+why.reason, "session work guard: deferring close of %s (%s): runtime %q liveness unknown: %v\n", info.ID, why.reason, name, err)
+			return false
+		}
+		if !stopped {
+			fmt.Fprintf(stderr, "session work guard: declining to close %s: runtime %q is still running\n", info.ID, name) //nolint:errcheck
+			return false
+		}
 	}
 	return closeSeat(store, sw, info, why, now, stderr)
+}
+
+// runtimeConfirmedStopped is the liveness read for a decision that destroys
+// state when the runtime is gone: closing its session bead, reaping it, or
+// treating it as stopped. It answers (true, nil) only when the provider
+// confirms the runtime is not running, (false, nil) when it is running, and
+// (false, err) when it cannot tell: a remote provider's IsRunning answers
+// false on any API error, so a bare IsRunning=false is not proof of absence.
+// Callers treat the error as "keep the bead and the runtime; decide on a later
+// pass". The bool IsRunning stays the first read, so a running runtime costs
+// no extra probe; only a not-running answer is checked again through the
+// error-bearing observation (runtime.LivenessObserverWithError). A provider
+// without that capability answers the second read with its bool form, as
+// before.
+func runtimeConfirmedStopped(sp runtime.Provider, name string) (bool, error) {
+	if sp.IsRunning(name) {
+		livenessDeferrals.clear(name)
+		return false, nil
+	}
+	obs, err := runtime.ObserveLivenessWithError(sp, name, nil)
+	if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+		return false, err
+	}
+	if err == nil && obs.Running {
+		livenessDeferrals.clear(name)
+		return false, nil
+	}
+	livenessDeferrals.clear(name)
+	return true, nil
+}
+
+// livenessDeferrals remembers which (session, decision) pairs have already
+// logged a deferral for the current unknown-liveness episode, so an outage
+// that lasts many reconcile passes logs one line per deferred decision and
+// not one per pass. A definitive answer for the session ends its episode.
+var livenessDeferrals = &livenessDeferralLog{seen: map[string]map[string]struct{}{}}
+
+type livenessDeferralLog struct {
+	mu   sync.Mutex
+	seen map[string]map[string]struct{}
+}
+
+// first records (name, decision) and reports whether it is new this episode.
+func (l *livenessDeferralLog) first(name, decision string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	decisions := l.seen[name]
+	if decisions == nil {
+		decisions = map[string]struct{}{}
+		l.seen[name] = decisions
+	}
+	if _, ok := decisions[decision]; ok {
+		return false
+	}
+	decisions[decision] = struct{}{}
+	return true
+}
+
+func (l *livenessDeferralLog) clear(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.seen, name)
+}
+
+// noteLivenessDeferral logs a decision deferred because name's runtime
+// liveness is unknown, once per decision per unknown-liveness episode.
+func noteLivenessDeferral(stderr io.Writer, name, decision, format string, args ...any) {
+	if stderr == nil || !livenessDeferrals.first(name, decision) {
+		return
+	}
+	fmt.Fprintf(stderr, format, args...) //nolint:errcheck // best-effort diagnostics
 }
 
 func stopRuntimeBeforeSessionBeadMutation(
@@ -4251,14 +4332,24 @@ func stopRuntimeBeforeSessionBeadMutation(
 	if sessionName == "" || sp == nil {
 		return true
 	}
-	if !sp.IsRunning(sessionName) {
+	stopped, err := runtimeConfirmedStopped(sp, sessionName)
+	if err != nil {
+		noteLivenessDeferral(stderr, sessionName, reason, "session beads: deferring %s %q (bead %s): runtime liveness unknown: %v\n", reason, sessionName, b.ID, err)
+		return false
+	}
+	if stopped {
 		return true
 	}
 	if err := controllerKillSessionRow(cityPath, store, sp, cfg, sessionInfoFromBead(b)); err != nil {
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): %v\n", reason, sessionName, b.ID, err) //nolint:errcheck
 		return false
 	}
-	if sp.IsRunning(sessionName) {
+	stopped, err = runtimeConfirmedStopped(sp, sessionName)
+	if err != nil {
+		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): cannot confirm stop: %v\n", reason, sessionName, b.ID, err) //nolint:errcheck
+		return false
+	}
+	if !stopped {
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): still running after stop\n", reason, sessionName, b.ID) //nolint:errcheck
 		return false
 	}
@@ -4285,14 +4376,24 @@ func stopRuntimeBeforeSessionBeadMutationInfo(
 	if sessionName == "" || sp == nil {
 		return true
 	}
-	if !sp.IsRunning(sessionName) {
+	stopped, err := runtimeConfirmedStopped(sp, sessionName)
+	if err != nil {
+		noteLivenessDeferral(stderr, sessionName, reason, "session beads: deferring %s %q (bead %s): runtime liveness unknown: %v\n", reason, sessionName, info.ID, err)
+		return false
+	}
+	if stopped {
 		return true
 	}
 	if err := controllerKillSessionRow(cityPath, store, sp, cfg, info); err != nil {
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): %v\n", reason, sessionName, info.ID, err) //nolint:errcheck
 		return false
 	}
-	if sp.IsRunning(sessionName) {
+	stopped, err = runtimeConfirmedStopped(sp, sessionName)
+	if err != nil {
+		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): cannot confirm stop: %v\n", reason, sessionName, info.ID, err) //nolint:errcheck
+		return false
+	}
+	if !stopped {
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): still running after stop\n", reason, sessionName, info.ID) //nolint:errcheck
 		return false
 	}
