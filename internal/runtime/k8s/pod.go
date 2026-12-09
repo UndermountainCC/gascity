@@ -348,6 +348,74 @@ func projectControllerRuntimePathToPod(path, ctrlCity, ctrlRuntimeDir, podRuntim
 // refused before it is created, rather than started with no Dolt target.
 var ErrPodDoltEndpointUnconfigured = errors.New("no pod Dolt endpoint configured: the session's Dolt store is reachable only on the controller host (bd-owned proxied-server or direct-local server); set GC_K8S_DOLT_HOST and GC_K8S_DOLT_PORT to an endpoint pods can reach")
 
+// ErrPodDoltCredentialsUnconfigured reports a bd-owned Dolt scope
+// (GC_DOLT_LOCAL_ONLY=1, for the selected store or the City store a pod
+// initializes) that gives the pod no Dolt user. The pod's bd would then log in
+// to the configured endpoint as bd's default user, root, with no password. The
+// pod is refused before it is created instead.
+var ErrPodDoltCredentialsUnconfigured = errors.New("no Dolt user for the pod: the session's Dolt store is a bd-owned proxied-server or direct-local scope, so the pod's bd would log in to the pod Dolt endpoint as root; project the Dolt user and password with [session.k8s] secret_env (GC_DOLT_USER and GC_DOLT_PASSWORD, or BEADS_DOLT_SERVER_USER and BEADS_DOLT_PASSWORD)")
+
+// podDoltCredentialMirrors pairs each gc Dolt credential name with the name bd
+// reads for it in server mode. bd reads only the BEADS_ names; the host-side
+// mirror in cmd/gc fills them for host bd processes, but a Pod's bd starts from
+// the Pod spec.
+var podDoltCredentialMirrors = []struct{ gc, bd string }{
+	{gc: "GC_DOLT_USER", bd: "BEADS_DOLT_SERVER_USER"},
+	{gc: "GC_DOLT_PASSWORD", bd: "BEADS_DOLT_PASSWORD"},
+}
+
+// mirroredPodSecretEnv returns secretEnv plus, for each gc Dolt credential it
+// projects, the same Secret key under the name bd reads. A bd name secretEnv
+// already projects keeps its own Secret key. The result never carries a value:
+// every mirror is another secretKeyRef.
+func mirroredPodSecretEnv(secretEnv []runtime.K8sSecretEnv) []runtime.K8sSecretEnv {
+	names := make(map[string]struct{}, len(secretEnv))
+	for _, projection := range secretEnv {
+		names[projection.Name] = struct{}{}
+	}
+	out := append([]runtime.K8sSecretEnv(nil), secretEnv...)
+	for _, mirror := range podDoltCredentialMirrors {
+		if _, explicit := names[mirror.bd]; explicit {
+			continue
+		}
+		for _, projection := range secretEnv {
+			if projection.Name == mirror.gc {
+				projection.Name = mirror.bd
+				out = append(out, projection)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// requirePodDoltUser fails a pod for a bd-owned Dolt scope (the selected store,
+// or, when cityStore says the pod initializes it, the City store described
+// under GC_K8S_CITY_) unless the pod receives a Dolt user:
+// a secretEnv projection, or a non-empty controller value, named GC_DOLT_USER
+// or BEADS_DOLT_SERVER_USER. secretEnv is the list after mirroring. Either
+// source reaches bd as BEADS_DOLT_SERVER_USER: a projected GC_DOLT_USER through
+// mirroredPodSecretEnv, a plain one through the plain mirror in
+// buildPodEnvWithSecretEnv.
+func requirePodDoltUser(cfgEnv map[string]string, secretEnv []runtime.K8sSecretEnv, cityStore bool) error {
+	selected := strings.TrimSpace(cfgEnv["GC_DOLT_LOCAL_ONLY"]) == "1"
+	city := cityStore && strings.TrimSpace(cfgEnv["GC_K8S_CITY_DOLT_LOCAL_ONLY"]) == "1"
+	if !selected && !city {
+		return nil
+	}
+	for _, name := range []string{"GC_DOLT_USER", "BEADS_DOLT_SERVER_USER"} {
+		if strings.TrimSpace(cfgEnv[name]) != "" {
+			return nil
+		}
+		for _, projection := range secretEnv {
+			if projection.Name == name {
+				return nil
+			}
+		}
+	}
+	return ErrPodDoltCredentialsUnconfigured
+}
+
 // projectedPodDoltEnv adapts the controller projection to a pod-visible Dolt
 // target. configuredHost and configuredPort are the provider's pod Dolt
 // endpoint (GC_K8S_DOLT_HOST/PORT), both empty when the operator configured
@@ -821,7 +889,8 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 
 func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string, secretEnv []runtime.K8sSecretEnv) ([]corev1.EnvVar, error) {
 	// Start with cfg.Env, removing controller-only vars.
-	// Auth creds (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) intentionally pass through.
+	// Auth creds (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) pass
+	// through, except a name secretEnv projects: the Secret is its only source.
 	// GC_DOLT_MANAGED_LOCAL and GC_DOLT_LOCAL_ONLY mark a controller-local
 	// target, which projectedPodDoltEnv rewrites to a pod-visible endpoint.
 	// BEADS_DOLT_PROXIED_SERVER and BEADS_PROXIED_SERVER_ROOT_PATH select bd's
@@ -851,13 +920,35 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 			skip[key] = true
 		}
 	}
+	if len(secretEnv) == 0 {
+		secretEnv = []runtime.K8sSecretEnv{{Name: "GITHUB_TOKEN", Secret: "git-credentials", Key: "token"}}
+	}
+	secretEnv = mirroredPodSecretEnv(secretEnv)
+	for _, projection := range secretEnv {
+		for _, mirror := range podDoltCredentialMirrors {
+			if projection.Name == mirror.gc || projection.Name == mirror.bd {
+				skip[projection.Name] = true
+			}
+		}
+	}
 
 	ctrlCity := controllerCityPath(cfgEnv)
 	ctrlRuntimeDir := strings.TrimSpace(cfgEnv["GC_CITY_RUNTIME_DIR"])
 	podRuntimeDir := projectedPodRuntimeDir(cfgEnv, ctrlCity)
 
+	// A controller-supplied gc Dolt credential the Secret does not replace
+	// also fills the bd name when that is unset, as cmd/gc's host mirror does:
+	// the value is already in the Pod spec under the gc name.
+	podEnv := maps.Clone(cfgEnv)
+	for _, mirror := range podDoltCredentialMirrors {
+		if skip[mirror.gc] || skip[mirror.bd] || podEnv[mirror.gc] == "" || strings.TrimSpace(podEnv[mirror.bd]) != "" {
+			continue
+		}
+		podEnv[mirror.bd] = podEnv[mirror.gc]
+	}
+
 	var env []corev1.EnvVar
-	for k, v := range cfgEnv {
+	for k, v := range podEnv {
 		if skip[k] {
 			continue
 		}
@@ -884,6 +975,11 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	if err != nil {
 		return nil, err
 	}
+	// The City store's half of this check needs the provider's staging mode;
+	// Start makes it before any Pod is touched.
+	if err := requirePodDoltUser(cfgEnv, secretEnv, false); err != nil {
+		return nil, err
+	}
 	projectedKeys := make([]string, 0, len(projectedDolt))
 	for key := range projectedDolt {
 		projectedKeys = append(projectedKeys, key)
@@ -901,9 +997,6 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	// This is the pod's only declaration: the cfgEnv value is skipped above.
 	env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: claudeConfigDir(cfgEnv["LINUX_USERNAME"])})
 
-	if len(secretEnv) == 0 {
-		secretEnv = []runtime.K8sSecretEnv{{Name: "GITHUB_TOKEN", Secret: "git-credentials", Key: "token"}}
-	}
 	for _, projection := range secretEnv {
 		env = append(env, corev1.EnvVar{
 			Name: projection.Name,
