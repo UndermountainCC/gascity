@@ -1824,8 +1824,8 @@ func (m *Manager) updateWakeStamp(id string, next func(current string) (string, 
 // unconfirmed missing-server answer, such as a live server whose socket file
 // was deleted, still fails the stop.
 //
-// A Stop failure is suppressed ONLY when the runtime did not report a live
-// process beforehand (historical Suspend semantics: cleanup of an already-dead
+// A Stop failure is suppressed ONLY when the runtime was confirmed not live
+// beforehand: IsRunning false and no failed error-bearing observation (historical Suspend semantics: cleanup of an already-dead
 // session is best-effort). A failure to tear down a runtime that WAS live is
 // reported: callers treat a nil return as "the seat stopped" — stopTargetsBounded
 // prints "Stopped agent", counts it, and records SessionStopped — so swallowing
@@ -1837,6 +1837,13 @@ func (m *Manager) tearDownRuntimeForSuspend(sessName string) error {
 		return nil
 	}
 	running := m.sp.IsRunning(sessName)
+	if !running {
+		// A remote provider's IsRunning answers false when it cannot look (a
+		// k8s API outage). Only a confirmed absence may excuse a failed stop.
+		if _, obsErr := runtime.ObserveLivenessWithError(m.sp, sessName, nil); obsErr != nil && !errors.Is(obsErr, runtime.ErrSessionNotFound) {
+			running = true
+		}
+	}
 	err := runtime.StopForCleanup(m.sp, sessName)
 	if err != nil && !running {
 		err = nil
