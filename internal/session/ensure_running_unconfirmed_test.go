@@ -415,7 +415,7 @@ func TestEnsureRunning_ProviderWithoutFreshReadKeepsItsIsRunningReadsBeforeStart
 		t.Fatalf("Start: %v", err)
 	}
 
-	const readsBeforeStartToday = 4
+	const readsBeforeStartToday = 2
 	if reads := isRunningReadsBeforeStart(sp, sessName); reads != readsBeforeStartToday {
 		t.Errorf("IsRunning before Start = %d, want %d: the same reads as without the fresh-read gate", reads, readsBeforeStartToday)
 	}

@@ -15,20 +15,25 @@ func (h *SessionHandle) Pending(ctx context.Context) (*PendingInteraction, error
 
 // PendingStatus reports both the current interaction, if any, and whether the
 // underlying runtime supports interactive blocking requests at all.
+//
+// It decides from the persisted session first and probes the runtime only for
+// a session whose backend may hold an interaction: a closed or dormant session,
+// or one served by a backend without structured interactions (a hybrid's k8s
+// leg), answers (nil, false) with no runtime call. The enriched read after that
+// still turns a stale active session whose runtime is gone into asleep.
 func (h *SessionHandle) PendingStatus(context.Context) (*PendingInteraction, bool, error) {
 	id := h.currentSessionID()
 	if id == "" {
 		return nil, false, nil
 	}
-	info, err := h.manager.Get(id)
+	info, err := h.manager.GetPersisted(id)
 	if err != nil {
 		return nil, false, err
 	}
-	if info.Closed {
+	if pendingSkipsSession(info) || h.manager.InteractionUnsupported(info.SessionName) {
 		return nil, false, nil
 	}
-	switch info.State {
-	case sessionpkg.StateAsleep, sessionpkg.StateSuspended, sessionpkg.StateDrained, sessionpkg.StateArchived:
+	if pendingSkipsSession(h.manager.EnrichInfo(info)) {
 		return nil, false, nil
 	}
 	pending, supported, err := h.manager.Pending(id)
@@ -64,4 +69,17 @@ func (h *SessionHandle) Respond(ctx context.Context, req InteractionResponse) er
 		return h.manager.RespondFenced(ctx, id, req.Fence, response)
 	}
 	return h.manager.Respond(id, response)
+}
+
+// pendingSkipsSession reports that a session cannot hold a pending
+// interaction: it is closed, or its state is dormant.
+func pendingSkipsSession(info sessionpkg.Info) bool {
+	if info.Closed {
+		return true
+	}
+	switch info.State {
+	case sessionpkg.StateAsleep, sessionpkg.StateSuspended, sessionpkg.StateDrained, sessionpkg.StateArchived:
+		return true
+	}
+	return false
 }
