@@ -389,9 +389,15 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	}
 	storeScopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
 	sessionRigRoot := rigRoot
-	// Any session that can land in a pod needs the store identity pods verify.
-	podSession := sessionProviderUsesK8sPods(effectiveSessionProvider(cfgAgent.Session, p.sessionProvider)) ||
-		(strings.TrimSpace(cfgAgent.Session) == "" && sessionProviderUsesK8sPods(strings.TrimSpace(os.Getenv("GC_SESSION"))))
+	// A session that lands in a pod needs the store identity pods verify. Under
+	// hybrid only the sessions routed to a k8s leg do: every other session
+	// gets exactly the environment its local leg would give it on its own.
+	var sessionCfg config.SessionConfig
+	if p.city != nil {
+		sessionCfg = p.city.Session
+	}
+	podSession := sessionLandsInK8sPod(effectiveSessionProvider(cfgAgent.Session, p.sessionProvider), sessionCfg, sessName) ||
+		(strings.TrimSpace(cfgAgent.Session) == "" && sessionLandsInK8sPod(strings.TrimSpace(os.Getenv("GC_SESSION")), sessionCfg, sessName))
 	if podSession {
 		if samePath(storeScopeRoot, p.cityPath) {
 			sessionRigRoot = ""
@@ -1169,8 +1175,18 @@ func prependStartupPromptToNudge(prompt, nudge string) string {
 
 const startupPromptNudgeSeparator = "\n\n---\n\n"
 
-// sessionProviderUsesK8sPods reports whether a session provider can run sessions
-// in generated Kubernetes pods.
-func sessionProviderUsesK8sPods(provider string) bool {
-	return provider == "k8s" || provider == "hybrid"
+// sessionLandsInK8sPod reports whether the session named sessionName starts
+// in a generated Kubernetes pod when the session provider named provider runs
+// it. Every k8s session does. A hybrid session does only when the hybrid
+// router sends it to a k8s leg (hybridSessionLegName, the same remote pattern
+// and match the router uses); sc is the city's [session] config.
+func sessionLandsInK8sPod(provider string, sc config.SessionConfig, sessionName string) bool {
+	switch provider {
+	case "k8s":
+		return true
+	case "hybrid":
+		return hybridSessionLegName(sc, sessionName) == "k8s"
+	default:
+		return false
+	}
 }
