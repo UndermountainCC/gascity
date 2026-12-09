@@ -36,6 +36,7 @@ var (
 	_ runtime.ExecProvider                = (*Provider)(nil)
 	_ runtime.LivenessObserverWithError   = (*Provider)(nil)
 	_ runtime.AttachmentObserverWithError = (*Provider)(nil)
+	_ runtime.ObservationScopeProvider    = (*Provider)(nil)
 )
 
 // livenessObservationTimeout bounds the Kubernetes API and pod-exec reads
@@ -86,8 +87,10 @@ type Provider struct {
 	secretMounts       []runtime.K8sSecretMount
 	postStartSettle    time.Duration      // settle time before post-start liveness check
 	stderr             io.Writer          // warning output (default os.Stderr)
+	info               io.Writer          // informational output, such as the city template payload (default os.Stderr; nil drops it)
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
+	scope              observationScope   // batched reads inside an open observation scope (observation_scope.go)
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -181,6 +184,7 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		podSecurity:        podSecurity,
 		postStartSettle:    3 * time.Second,
 		stderr:             os.Stderr,
+		info:               os.Stderr,
 		nodeSelector:       scheduling.nodeSelector,
 		tolerations:        scheduling.tolerations,
 		affinity:           scheduling.affinity,
@@ -278,6 +282,7 @@ func newProviderWithOps(ops k8sOps) *Provider {
 
 // Start creates a new K8s pod running a tmux session with the agent command.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	defer p.ForgetObservation(name)
 	if p.image == "" {
 		return fmt.Errorf("starting session %q: GC_K8S_IMAGE is required", name)
 	}
@@ -395,7 +400,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		// Initialize the city inside the pod.
 		if ctrlCity != "" {
 			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
-			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity); err != nil {
+			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity, p.info); err != nil {
 				cleanup("City initialization failed")
 				return fmt.Errorf("initializing City in pod for session %q: %w", name, err)
 			}
@@ -566,6 +571,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 // server itself died (not just the agent), respawn-pane fails and Relaunch
 // returns ErrSessionNotFound so the reconciler reprovisions.
 func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	defer p.ForgetObservation(name)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -651,6 +657,7 @@ func k8sRequiresPostStartLiveness(cfg runtime.Config) bool {
 // genuine Kubernetes NotFound (the pod raced to gone) is treated as idempotent.
 // This mirrors the ssh provider's Stop discrimination.
 func (p *Provider) Stop(name string) error {
+	defer p.forgetSession(name)
 	ctx := context.Background()
 	label := SanitizeLabel(name)
 
@@ -685,6 +692,7 @@ func (p *Provider) Interrupt(name string) error {
 // the exec does not honor its context: the exec is left to finish on its own,
 // and its result is dropped.
 func (p *Provider) interruptWithin(name string, timeout time.Duration) error {
+	defer p.ForgetObservation(name)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	done := make(chan error, 1)
@@ -704,7 +712,12 @@ func (p *Provider) interruptWithin(name string, timeout time.Duration) error {
 // session. It answers false when that cannot be told within
 // livenessObservationTimeout; [Provider.ObserveLivenessWithError] keeps the
 // difference.
+// Inside an open observation scope a session with a positive capture is
+// answered from it (observation_scope.go).
 func (p *Provider) IsRunning(name string) bool {
+	if _, ok := p.scopedObservation(name); ok {
+		return true
+	}
 	ctx, cancel := observationContext()
 	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
@@ -719,7 +732,13 @@ func (p *Provider) IsRunning(name string) bool {
 
 // ObserveLivenessWithError reports pod and agent-process liveness without
 // collapsing Kubernetes API or pod-exec failures into confirmed absence.
+// Inside an open observation scope a session with a positive capture is
+// answered from it (observation_scope.go).
 func (p *Provider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	p.rememberProcessNames(name, processNames)
+	if obs, ok := p.scopedObservation(name); ok {
+		return p.scopedLiveness(name, obs, processNames)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), livenessObservationTimeout)
 	defer cancel()
 
@@ -776,7 +795,12 @@ func (p *Provider) IsAttached(name string) bool {
 // is gone (no running pod, or tmux has no such session: an error wrapping
 // runtime.ErrSessionNotFound), or the probe could not answer within
 // livenessObservationTimeout (an error wrapping runtime.ErrRuntimeUnavailable).
+// Inside an open observation scope a session with a positive capture is
+// answered from it (observation_scope.go).
 func (p *Provider) IsAttachedWithError(name string) (bool, error) {
+	if obs, ok := p.scopedObservation(name); ok {
+		return scopedAttached(name, obs)
+	}
 	ctx, cancel := observationContext()
 	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
@@ -795,16 +819,7 @@ func (p *Provider) IsAttachedWithError(name string) (bool, error) {
 		}
 		return false, fmt.Errorf("k8s is-attached %q: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}
-	count := strings.TrimSpace(output)
-	if count == "" {
-		// tmux answers a missing target with an empty line on some versions.
-		return false, fmt.Errorf("%w: k8s session %q: tmux reported no session", runtime.ErrSessionNotFound, name)
-	}
-	clients, perr := strconv.Atoi(count)
-	if perr != nil {
-		return false, fmt.Errorf("%w: k8s session %q: unexpected #{session_attached} %q", runtime.ErrRuntimeUnavailable, name, count)
-	}
-	return clients > 0, nil
+	return parseSessionAttached(name, output)
 }
 
 // Attach shells out to kubectl exec -it for full TTY passthrough.
@@ -892,6 +907,7 @@ func (p *Provider) SendKeys(name string, keys ...string) error {
 // clock, so the echo is matched there and only the grace runs on the
 // provider's ([runtime.PokeLedger]).
 func (p *Provider) poke(ctx context.Context, name string, send func() error) error {
+	defer p.ForgetObservation(name)
 	commit := p.pokes.Begin(name, p.rawActivity(ctx, name))
 	if err := send(); err != nil {
 		return err
@@ -916,6 +932,7 @@ func (p *Provider) RunLive(_ string, _ runtime.Config) error {
 // SetMeta stores a key-value pair in the tmux environment. The pod lookup and
 // the exec share one observationContext bound.
 func (p *Provider) SetMeta(name, key, value string) error {
+	defer p.ForgetObservation(name)
 	ctx, cancel := observationContext()
 	defer cancel()
 	podName, err := p.findPod(ctx, name)
@@ -931,7 +948,14 @@ func (p *Provider) SetMeta(name, key, value string) error {
 // keys (isPodIdentityKey) are read from the serving pod's spec first, with
 // that pod's tmux environment as the fallback (getPodIdentityMeta). The pod
 // lookup and the exec share one observationContext bound.
+// Inside an open observation scope a session with a positive capture is
+// answered from it (observation_scope.go).
 func (p *Provider) GetMeta(name, key string) (string, error) {
+	if obs, ok := p.scopedObservation(name); ok {
+		if value, answered := scopedMeta(obs, key); answered {
+			return value, nil
+		}
+	}
 	ctx, cancel := observationContext()
 	defer cancel()
 	if isPodIdentityKey(key) {
@@ -1042,6 +1066,7 @@ func firstRunningPod(pods []corev1.Pod) *corev1.Pod {
 // RemoveMeta removes a metadata key from the tmux environment. The pod lookup
 // and the exec share one observationContext bound.
 func (p *Provider) RemoveMeta(name, key string) error {
+	defer p.ForgetObservation(name)
 	ctx, cancel := observationContext()
 	defer cancel()
 	podName, err := p.findPod(ctx, name)
@@ -1108,7 +1133,12 @@ func (p *Provider) ListRunningShared() bool { return true }
 // when the agent prints output. A pod list or exec that fails, or does not
 // answer within livenessObservationTimeout, is an error wrapping
 // runtime.ErrRuntimeUnavailable, not a zero time.
+// Inside an open observation scope a session with a positive capture is
+// answered from it (observation_scope.go).
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
+	if obs, ok := p.scopedObservation(name); ok {
+		return p.pokes.Discount(name, scopedActivity(obs), p.clock()), nil
+	}
 	activity, err := p.readActivity(context.Background(), name)
 	if err != nil {
 		return time.Time{}, err
@@ -1151,6 +1181,7 @@ func (p *Provider) readActivity(ctx context.Context, name string) (time.Time, er
 
 // ClearScrollback clears the tmux scrollback buffer (best-effort).
 func (p *Provider) ClearScrollback(name string) error {
+	defer p.ForgetObservation(name)
 	_ = p.carrier().ClearScrollback(context.Background(), name) // best-effort
 	return nil
 }
@@ -1429,8 +1460,16 @@ func resolvePodHostedDoltIdentity(env map[string]string, prefix, managedHost, ma
 	}, nil
 }
 
-// initCityInPod copies the city directory and runs gc init inside the pod.
-func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity) error {
+// initCityInPod copies the city directory as a template and runs gc init
+// inside the pod. The copy leaves out the exact city-relative subtree skipRel
+// and what skipCityTemplateState selects: Dolt server state, bd backups, and
+// the controller's .gc runtime state. It writes the streamed payload size to
+// log once per call.
+func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity, log io.Writer) error {
+	normalizedSkipRel, err := validateSkipRel(skipRel)
+	if err != nil {
+		return err
+	}
 	// Streaming may leave a partial directory if the source or pod exec fails.
 	// Use a bounded cleanup context even when the caller has been canceled.
 	defer func() {
@@ -1439,8 +1478,17 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 		_, _ = ops.execInPod(cleanupCtx, podName, AgentContainer, []string{"rm", "-rf", "/tmp/city-src"}, nil)
 	}()
 
-	// Copy the city directory into the pod, including its current .gc state.
-	if err := copyDirToPodSkipping(ctx, ops, podName, AgentContainer, ctrlCity, "/tmp/city-src", skipRel); err != nil {
+	started := time.Now()
+	stats, err := copyDirToPodInternal(ctx, ops, podName, AgentContainer, ctrlCity, "/tmp/city-src", skipExactSubtree(skipCityTemplateState, normalizedSkipRel))
+	if log != nil {
+		outcome := "copied"
+		if err != nil {
+			outcome = "failed copying"
+		}
+		fmt.Fprintf(log, "gc: k8s: %s city template %s to pod %s:/tmp/city-src: %d entries, %d bytes in %s\n", //nolint:errcheck // best-effort log
+			outcome, ctrlCity, podName, stats.Entries, stats.Bytes, time.Since(started).Round(time.Millisecond))
+	}
+	if err != nil {
 		return err
 	}
 	if err := writePodCityPrefix(ctx, ops, podName, identity); err != nil {
@@ -1469,8 +1517,7 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 		)
 	}
 	args = append(args, "--no-start", "--skip-provider-readiness")
-	_, err := ops.execInPod(ctx, podName, AgentContainer, args, nil)
-	if err != nil {
+	if _, err := ops.execInPod(ctx, podName, AgentContainer, args, nil); err != nil {
 		return err
 	}
 	return nil
