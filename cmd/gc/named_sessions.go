@@ -124,6 +124,34 @@ func keepsRequalifiedRuntimeName(b beads.Bead, cfg *config.City, cityName string
 	return keepsBareRuntimeName(requalifiedPriorIdentityOfBead(b, cfg), b.Metadata["session_name"], cfg, cityName)
 }
 
+// keepsAdoptedPoolRuntimeName reports whether b, a configured named session
+// row for spec, is the canonical-singleton backing pool's instance that the
+// named pass adopted and still carries the runtime name its pool create gave
+// it. Routed (gc.routed_to) work on an on_demand named session's template is
+// pool demand (buildDesiredState), so the pool mints the session under its
+// bead-ID-scoped PoolSessionName ("<template>-<bead id>"; rows minted before
+// v1.5.0 carry the identity-derived "-pool" step-aside instead). The singleton
+// collapse then gives it the identity as alias, FindCanonicalNamedSessionInfo's
+// alias pass adopts it as the named session's canonical row, and sync stamps it
+// configured-named. That name is the row's own, as a requalified row's bare
+// runtime name is (keepsRequalifiedRuntimeName): the legacy reconfigured sweep
+// keeps the row, and once stopped it sleeps as the named session and wakes on
+// the next routed demand (alias suppression keeps the pool from minting a
+// second instance). Reading it as a reconfiguration would put a close on every
+// tick of the running session, held off only by the runtime liveness probe.
+// A template that is no longer a canonical singleton does not keep the name.
+func keepsAdoptedPoolRuntimeName(b beads.Bead, spec namedSessionSpec) bool {
+	if spec.Agent == nil || !spec.Agent.UsesCanonicalSingletonPoolIdentity() {
+		return false
+	}
+	sessionName := strings.TrimSpace(b.Metadata["session_name"])
+	if sessionName == "" || strings.TrimSpace(b.ID) == "" {
+		return false
+	}
+	return sessionName == PoolSessionName(spec.Agent.QualifiedName(), b.ID) ||
+		sessionName == boundSessionNameLength(spec.SessionName+poolRuntimeNameSuffix)
+}
+
 // keepsRequalifiedRuntimeNameInfo is keepsRequalifiedRuntimeName for a
 // session row.
 func keepsRequalifiedRuntimeNameInfo(info session.Info, cfg *config.City, cityName string) bool {
