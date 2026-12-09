@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 func writeHostedK8SScope(t *testing.T, root, id, prefix, database, host string, port int, origin string) {
@@ -129,9 +131,13 @@ func TestResolveTemplateCarriesSelectedAndCityK8SIdentities(t *testing.T) {
 		}
 	})
 
-	t.Run("hybrid city provider receives pod store identity", func(t *testing.T) {
+	t.Run("hybrid city provider receives pod store identity for a remote-routed session", func(t *testing.T) {
+		t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
 		agent := &config.Agent{Name: "mayor", Scope: "city", Provider: "test"}
 		p := params()
+		hybridCfg := *cfg
+		hybridCfg.Session = config.SessionConfig{Provider: "hybrid", RemoteMatch: "mayor"}
+		p.city = &hybridCfg
 		p.sessionProvider = "hybrid"
 		tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
 		if err != nil {
@@ -238,4 +244,156 @@ func TestK8SSessionStoreIdentityFailsClosedOnMissingOrConflictingIdentity(t *tes
 			}
 		})
 	}
+}
+
+// podStoreEnvKeys are the keys only a session that lands in a pod receives.
+var podStoreEnvKeys = []string{
+	"GC_STORE_ROOT", "GC_STORE_SCOPE", "GC_BEADS_PROJECT_ID",
+	"GC_K8S_CITY_BEADS_PROJECT_ID", "GC_K8S_CITY_STORE_ROOT", "GC_K8S_CITY_DOLT_HOST",
+}
+
+func TestResolveTemplateHybridGivesPodEnvOnlyToRemoteRoutedSessions(t *testing.T) {
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_SESSION", "")
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(cityPath, "repos", "frontend")
+	writeHostedK8SScope(t, cityPath, "hq-project", "hq", "bd_hq_project", "hq.dolt.example", 4406, "city_canonical")
+	writeHostedK8SScope(t, rigPath, "frontend-project", "fe", "bd_frontend_project", "frontend.dolt.example", 4407, "explicit")
+	cityConfig := func(provider string) *config.City {
+		return &config.City{
+			Workspace: config.Workspace{Provider: "test"},
+			Providers: map[string]config.ProviderSpec{"test": {Command: "echo", PromptMode: "none"}},
+			Rigs:      []config.Rig{{Name: "frontend", Path: rigPath, Prefix: "fe"}},
+			Session: config.SessionConfig{
+				Provider:    provider,
+				RemoteMatch: "probe",
+				Hybrid:      config.HybridSessionConfig{Local: "herdr", Remote: "k8s"},
+			},
+		}
+	}
+	resolve := func(t *testing.T, provider string, agent *config.Agent) TemplateParams {
+		t.Helper()
+		cfg := cityConfig(provider)
+		p := &agentBuildParams{
+			city: cfg, cityName: "city", cityPath: cityPath, workspace: &cfg.Workspace,
+			providers: cfg.Providers, lookPath: func(string) (string, error) { return "/bin/echo", nil },
+			fs: fsys.OSFS{}, rigs: cfg.Rigs, beaconTime: time.Unix(0, 0),
+			beadNames: make(map[string]string), stderr: io.Discard, sessionProvider: provider,
+		}
+		tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate(%s, provider %q): %v", agent.QualifiedName(), provider, err)
+		}
+		return tp
+	}
+	assertSameAsHerdr := func(t *testing.T, agent *config.Agent) TemplateParams {
+		t.Helper()
+		herdr := resolve(t, "herdr", agent)
+		hybrid := resolve(t, "hybrid", agent)
+		if !reflect.DeepEqual(hybrid.Env, herdr.Env) {
+			for key := range mergeEnv(herdr.Env, hybrid.Env) {
+				if herdr.Env[key] != hybrid.Env[key] {
+					t.Errorf("env %s: hybrid %q, herdr %q", key, hybrid.Env[key], herdr.Env[key])
+				}
+			}
+			t.Fatalf("hybrid env for local-routed %s differs from herdr env", agent.QualifiedName())
+		}
+		if got, want := runtime.CoreFingerprint(templateParamsToConfig(hybrid)), runtime.CoreFingerprint(templateParamsToConfig(herdr)); got != want {
+			t.Fatalf("hybrid core fingerprint for local-routed %s = %s, herdr = %s", agent.QualifiedName(), got, want)
+		}
+		for _, key := range podStoreEnvKeys {
+			if v, ok := hybrid.Env[key]; ok {
+				t.Errorf("local-routed %s carries pod env %s=%q", agent.QualifiedName(), key, v)
+			}
+		}
+		return hybrid
+	}
+	mayor := &config.Agent{Name: "mayor", Scope: "city", Provider: "test"}
+	rigWorker := &config.Agent{Name: "worker", Dir: "frontend", Scope: "rig", Provider: "test"}
+	probe := &config.Agent{Name: "probe", Scope: "city", Provider: "test"}
+
+	t.Run("city-scoped local agent matches herdr with empty BEADS_DIR", func(t *testing.T) {
+		t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+		tp := assertSameAsHerdr(t, mayor)
+		if v, ok := tp.Env["BEADS_DIR"]; !ok || v != "" {
+			t.Fatalf("BEADS_DIR = %q (present %v), want present and empty", v, ok)
+		}
+	})
+
+	t.Run("rig-scoped local agent matches herdr", func(t *testing.T) {
+		t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+		tp := assertSameAsHerdr(t, rigWorker)
+		if got, want := tp.Env["BEADS_DIR"], filepath.Join(rigPath, ".beads"); got != want {
+			t.Fatalf("BEADS_DIR = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("remote_match agent receives full pod env", func(t *testing.T) {
+		t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+		tp := resolve(t, "hybrid", probe)
+		for key, want := range map[string]string{
+			"BEADS_DIR":                    filepath.Join(cityPath, ".beads"),
+			"GC_STORE_ROOT":                cityPath,
+			"GC_STORE_SCOPE":               "city",
+			"GC_BEADS_SCOPE_ROOT":          cityPath,
+			"GC_BEADS_PROJECT_ID":          "hq-project",
+			"GC_K8S_CITY_BEADS_PROJECT_ID": "hq-project",
+			"GC_K8S_CITY_STORE_ROOT":       cityPath,
+			"GC_K8S_CITY_DOLT_HOST":        "hq.dolt.example",
+			"GC_K8S_CITY_DOLT_PORT":        "4406",
+		} {
+			if got := tp.Env[key]; got != want {
+				t.Errorf("%s = %q, want %q", key, got, want)
+			}
+		}
+	})
+
+	t.Run("GC_HYBRID_REMOTE_MATCH overrides remote_match", func(t *testing.T) {
+		t.Setenv("GC_HYBRID_REMOTE_MATCH", "mayor")
+		assertSameAsHerdr(t, probe)
+		tp := resolve(t, "hybrid", mayor)
+		if got, want := tp.Env["BEADS_DIR"], filepath.Join(cityPath, ".beads"); got != want {
+			t.Errorf("BEADS_DIR = %q, want %q", got, want)
+		}
+		if got := tp.Env["GC_K8S_CITY_BEADS_PROJECT_ID"]; got != "hq-project" {
+			t.Errorf("GC_K8S_CITY_BEADS_PROJECT_ID = %q, want hq-project", got)
+		}
+	})
+}
+
+func TestSessionLandsInK8sPod(t *testing.T) {
+	t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
+	remoteK8s := config.SessionConfig{RemoteMatch: "probe", Hybrid: config.HybridSessionConfig{Local: "herdr"}}
+	localK8s := config.SessionConfig{RemoteMatch: "probe", Hybrid: config.HybridSessionConfig{Local: "k8s", Remote: "tmux"}}
+	for _, tc := range []struct {
+		name     string
+		provider string
+		sc       config.SessionConfig
+		session  string
+		want     bool
+	}{
+		{"k8s always", "k8s", config.SessionConfig{}, "mayor", true},
+		{"herdr never", "herdr", remoteK8s, "probe", false},
+		{"empty provider never", "", remoteK8s, "probe", false},
+		{"hybrid remote-routed to k8s", "hybrid", remoteK8s, "city-probe-1", true},
+		{"hybrid local-routed", "hybrid", remoteK8s, "mayor", false},
+		{"hybrid empty pattern routes local", "hybrid", config.SessionConfig{}, "probe", false},
+		{"hybrid local leg k8s", "hybrid", localK8s, "mayor", true},
+		{"hybrid remote leg not k8s", "hybrid", localK8s, "probe", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sessionLandsInK8sPod(tc.provider, tc.sc, tc.session); got != tc.want {
+				t.Fatalf("sessionLandsInK8sPod(%q, %+v, %q) = %v, want %v", tc.provider, tc.sc, tc.session, got, tc.want)
+			}
+		})
+	}
+	t.Run("GC_HYBRID_REMOTE_MATCH overrides remote_match", func(t *testing.T) {
+		t.Setenv("GC_HYBRID_REMOTE_MATCH", "mayor")
+		if !sessionLandsInK8sPod("hybrid", remoteK8s, "mayor") {
+			t.Error("mayor not routed to k8s under the env override")
+		}
+		if sessionLandsInK8sPod("hybrid", remoteK8s, "probe") {
+			t.Error("probe still routed to k8s although the env override replaces remote_match")
+		}
+	})
 }
