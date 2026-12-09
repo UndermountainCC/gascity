@@ -961,9 +961,11 @@ func (p *Provider) RunLive(_ string, _ runtime.Config) error {
 	return nil
 }
 
-// SetMeta stores a key-value pair in the tmux environment.
+// SetMeta stores a key-value pair in the tmux environment. The pod lookup and
+// the exec share one observationContext bound.
 func (p *Provider) SetMeta(name, key, value string) error {
-	ctx := context.Background()
+	ctx, cancel := observationContext()
+	defer cancel()
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
@@ -975,9 +977,11 @@ func (p *Provider) SetMeta(name, key, value string) error {
 
 // GetMeta retrieves a metadata value from the tmux environment. Identity
 // keys (isPodIdentityKey) are read from the serving pod's spec first, with
-// that pod's tmux environment as the fallback (getPodIdentityMeta).
+// that pod's tmux environment as the fallback (getPodIdentityMeta). The pod
+// lookup and the exec share one observationContext bound.
 func (p *Provider) GetMeta(name, key string) (string, error) {
-	ctx := context.Background()
+	ctx, cancel := observationContext()
+	defer cancel()
 	if isPodIdentityKey(key) {
 		return p.getPodIdentityMeta(ctx, name, key)
 	}
@@ -1083,9 +1087,11 @@ func firstRunningPod(pods []corev1.Pod) *corev1.Pod {
 	return nil
 }
 
-// RemoveMeta removes a metadata key from the tmux environment.
+// RemoveMeta removes a metadata key from the tmux environment. The pod lookup
+// and the exec share one observationContext bound.
 func (p *Provider) RemoveMeta(name, key string) error {
-	ctx := context.Background()
+	ctx, cancel := observationContext()
+	defer cancel()
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
 		return nil // best-effort
@@ -1095,15 +1101,20 @@ func (p *Provider) RemoveMeta(name, key string) error {
 	return nil
 }
 
-// Peek captures the last N lines of tmux pane output (best-effort: empty on failure).
+// Peek captures the last N lines of tmux pane output (best-effort: empty on
+// failure, including a capture that outlives its observationContext bound).
 func (p *Provider) Peek(name string, lines int) (string, error) {
-	out, _ := p.carrier().Peek(context.Background(), name, lines) // best-effort
+	ctx, cancel := observationContext()
+	defer cancel()
+	out, _ := p.carrier().Peek(ctx, name, lines) // best-effort
 	return out, nil
 }
 
-// ListRunning returns names of all running sessions with the given prefix.
+// ListRunning returns names of all running sessions with the given prefix,
+// bounded by observationContext.
 func (p *Provider) ListRunning(prefix string) ([]string, error) {
-	ctx := context.Background()
+	ctx, cancel := observationContext()
+	defer cancel()
 	pods, err := p.ops.listPods(ctx, "app=gc-agent", "status.phase=Running")
 	if err != nil {
 		return nil, err
