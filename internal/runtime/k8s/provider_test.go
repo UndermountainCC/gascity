@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -4199,6 +4200,7 @@ func TestBuildPodEnvProjectsConfiguredEndpointForLocalOnlyDoltScope(t *testing.T
 			"BEADS_DOLT_PROXIED_SERVER":      "1",
 			"BEADS_PROXIED_SERVER_ROOT_PATH": "/host/city/.beads/proxieddb",
 			"GC_BEADS_BACKEND":               "dolt",
+			"GC_DOLT_USER":                   "probe",
 		},
 		"direct-local": {
 			"GC_DOLT_USER":             "probe",
@@ -4229,8 +4231,412 @@ func TestBuildPodEnvProjectsConfiguredEndpointForLocalOnlyDoltScope(t *testing.T
 					t.Errorf("%s = %q reached the pod; it selects a controller-local server", key, got)
 				}
 			}
-			if extra["GC_DOLT_USER"] != "" && envMap["GC_DOLT_USER"] != extra["GC_DOLT_USER"] {
-				t.Errorf("GC_DOLT_USER = %q, want the credential passed through unchanged", envMap["GC_DOLT_USER"])
+			if envMap["GC_DOLT_USER"] != "probe" || envMap["BEADS_DOLT_SERVER_USER"] != "probe" {
+				t.Errorf("GC_DOLT_USER = %q, BEADS_DOLT_SERVER_USER = %q, want the credential under both names", envMap["GC_DOLT_USER"], envMap["BEADS_DOLT_SERVER_USER"])
+			}
+		})
+	}
+}
+
+// localOnlyDoltSecrets is a secret_env that projects the Dolt credentials
+// under gc's names only, as the pinarete rehearsal (rev 12) did.
+func localOnlyDoltSecrets() []runtime.K8sSecretEnv {
+	return []runtime.K8sSecretEnv{
+		{Name: "GC_DOLT_USER", Secret: "dolt", Key: "user"},
+		{Name: "GC_DOLT_PASSWORD", Secret: "dolt", Key: "password"},
+	}
+}
+
+// podEnvNameCounts counts each env name in a pod's env list.
+func podEnvNameCounts(env []corev1.EnvVar) map[string]int {
+	counts := map[string]int{}
+	for _, e := range env {
+		counts[e.Name]++
+	}
+	return counts
+}
+
+// TestBuildPodEnvMirrorsProjectedDoltCredentialsToBdNames: bd reads only
+// BEADS_DOLT_SERVER_USER and BEADS_DOLT_PASSWORD in server mode, and with
+// neither set it logs in as root with no password. A Dolt credential projected
+// under gc's name is therefore also projected under bd's, as another
+// secretKeyRef to the same key. The Secret is then the only source of all four
+// names: the plain controller values never reach the Pod spec.
+func TestBuildPodEnvMirrorsProjectedDoltCredentialsToBdNames(t *testing.T) {
+	cfgEnv := localOnlyPodEnv(map[string]string{
+		"GC_DOLT_USER":           "plain-user",
+		"GC_DOLT_PASSWORD":       "plain-password",
+		"BEADS_DOLT_SERVER_USER": "plain-user",
+		"BEADS_DOLT_PASSWORD":    "plain-password",
+	})
+	env, err := buildPodEnvWithSecretEnv(cfgEnv, "/workspace", "10.42.3.1", "3307", localOnlyDoltSecrets())
+	if err != nil {
+		t.Fatalf("buildPodEnvWithSecretEnv: %v", err)
+	}
+	counts := podEnvNameCounts(env)
+	for name, key := range map[string]string{
+		"GC_DOLT_USER":           "user",
+		"BEADS_DOLT_SERVER_USER": "user",
+		"GC_DOLT_PASSWORD":       "password",
+		"BEADS_DOLT_PASSWORD":    "password",
+	} {
+		if !hasSecretEnvRef(env, name, "dolt", key) {
+			t.Errorf("%s is not a secretKeyRef to dolt/%s: %v", name, key, env)
+		}
+		if counts[name] != 1 {
+			t.Errorf("%s declared %d times, want once", name, counts[name])
+		}
+	}
+	for _, e := range env {
+		if e.Value == "plain-user" || e.Value == "plain-password" {
+			t.Errorf("%s carries the plain controller credential %q; the Secret must be its only source", e.Name, e.Value)
+		}
+		if strings.Contains(e.Name, "PASSWORD") && e.Value != "" {
+			t.Errorf("%s has a plain value", e.Name)
+		}
+	}
+}
+
+// TestBuildPodEnvKeepsExplicitBdDoltCredentialProjection: a bd name the
+// operator projects keeps its own Secret key; the gc name's key does not
+// replace it or add a second declaration.
+func TestBuildPodEnvKeepsExplicitBdDoltCredentialProjection(t *testing.T) {
+	secrets := append(localOnlyDoltSecrets(), runtime.K8sSecretEnv{Name: "BEADS_DOLT_SERVER_USER", Secret: "bd-dolt", Key: "login"})
+	env, err := buildPodEnvWithSecretEnv(localOnlyPodEnv(nil), "/workspace", "10.42.3.1", "3307", secrets)
+	if err != nil {
+		t.Fatalf("buildPodEnvWithSecretEnv: %v", err)
+	}
+	counts := podEnvNameCounts(env)
+	if !hasSecretEnvRef(env, "BEADS_DOLT_SERVER_USER", "bd-dolt", "login") || counts["BEADS_DOLT_SERVER_USER"] != 1 {
+		t.Errorf("BEADS_DOLT_SERVER_USER = %d declarations, want one secretKeyRef to bd-dolt/login: %v", counts["BEADS_DOLT_SERVER_USER"], env)
+	}
+	if !hasSecretEnvRef(env, "BEADS_DOLT_PASSWORD", "dolt", "password") || counts["BEADS_DOLT_PASSWORD"] != 1 {
+		t.Errorf("BEADS_DOLT_PASSWORD = %d declarations, want one secretKeyRef to dolt/password: %v", counts["BEADS_DOLT_PASSWORD"], env)
+	}
+}
+
+// TestBuildPodEnvMirrorsPlainDoltCredentialsToBdNames: with no secret_env
+// projection, a controller-supplied gc credential also fills an unset bd name,
+// as cmd/gc's host mirror does, and an explicit bd value is kept.
+func TestBuildPodEnvMirrorsPlainDoltCredentialsToBdNames(t *testing.T) {
+	for name, tc := range map[string]struct {
+		extra    map[string]string
+		wantUser string
+	}{
+		"gc names only": {
+			extra:    map[string]string{"GC_DOLT_USER": "probe", "GC_DOLT_PASSWORD": "pw"},
+			wantUser: "probe",
+		},
+		"explicit bd user": {
+			extra:    map[string]string{"GC_DOLT_USER": "probe", "GC_DOLT_PASSWORD": "pw", "BEADS_DOLT_SERVER_USER": "bd-probe"},
+			wantUser: "bd-probe",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := mustBuildPodEnv(t, localOnlyPodEnv(tc.extra), "/workspace", "10.42.3.1", "3307")
+			envMap := map[string]string{}
+			for _, e := range env {
+				envMap[e.Name] = e.Value
+			}
+			if envMap["BEADS_DOLT_SERVER_USER"] != tc.wantUser || envMap["BEADS_DOLT_PASSWORD"] != "pw" {
+				t.Errorf("bd credentials = %q/%q, want %q/%q", envMap["BEADS_DOLT_SERVER_USER"], envMap["BEADS_DOLT_PASSWORD"], tc.wantUser, "pw")
+			}
+			for n, c := range podEnvNameCounts(env) {
+				if c != 1 {
+					t.Errorf("%s declared %d times, want once", n, c)
+				}
+			}
+		})
+	}
+}
+
+// TestBuildPodEnvRefusesLocalOnlyDoltScopeWithoutDoltUser: a bd-owned scope
+// whose pod gets no Dolt user under either name is refused, rather than
+// started with a bd that logs in as root with no password.
+func TestBuildPodEnvRefusesLocalOnlyDoltScopeWithoutDoltUser(t *testing.T) {
+	for name, tc := range map[string]struct {
+		extra   map[string]string
+		secrets []runtime.K8sSecretEnv
+	}{
+		"no credentials": {},
+		"blank user":     {extra: map[string]string{"GC_DOLT_USER": " ", "BEADS_DOLT_SERVER_USER": ""}},
+		"password only": {secrets: []runtime.K8sSecretEnv{
+			{Name: "GC_DOLT_PASSWORD", Secret: "dolt", Key: "password"},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := buildPodEnvWithSecretEnv(localOnlyPodEnv(tc.extra), "/workspace", "10.42.3.1", "3307", tc.secrets)
+			if !errors.Is(err, ErrPodDoltCredentialsUnconfigured) {
+				t.Fatalf("buildPodEnvWithSecretEnv error = %v, want ErrPodDoltCredentialsUnconfigured", err)
+			}
+		})
+	}
+}
+
+// TestRequirePodDoltUserScopes pins which scopes need a pod Dolt user: a
+// bd-owned selected store, or a bd-owned City store the pod initializes.
+// gc-managed and external targets keep their earlier behavior.
+func TestRequirePodDoltUserScopes(t *testing.T) {
+	user := []runtime.K8sSecretEnv{{Name: "GC_DOLT_USER", Secret: "dolt", Key: "user"}}
+	city := map[string]string{"GC_K8S_CITY_DOLT_LOCAL_ONLY": "1"}
+	for name, tc := range map[string]struct {
+		env       map[string]string
+		secrets   []runtime.K8sSecretEnv
+		cityStore bool
+		wantErr   bool
+	}{
+		"selected local-only without user":    {env: map[string]string{"GC_DOLT_LOCAL_ONLY": "1"}, wantErr: true},
+		"city local-only without user":        {env: city, cityStore: true, wantErr: true},
+		"city local-only the pod never inits": {env: city},
+		"city local-only with secret user":    {env: city, cityStore: true, secrets: mirroredPodSecretEnv(user)},
+		"selected local-only plain bd user":   {env: map[string]string{"GC_DOLT_LOCAL_ONLY": "1", "BEADS_DOLT_SERVER_USER": "probe"}},
+		"managed local without user":          {env: runtimetest.WithheldManagedDoltEnv(), cityStore: true},
+		"external without user":               {env: map[string]string{"GC_DOLT_HOST": "dolt.example.com", "GC_DOLT_PORT": "3307"}, cityStore: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := requirePodDoltUser(tc.env, tc.secrets, tc.cityStore)
+			if tc.wantErr != errors.Is(err, ErrPodDoltCredentialsUnconfigured) || (!tc.wantErr && err != nil) {
+				t.Fatalf("requirePodDoltUser = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestStartRefusesLocalOnlyDoltScopeWithoutUserBeforeTouchingPods: the
+// missing-user refusal comes before Start lists, deletes or creates any Pod,
+// so a stale Pod for the session is left alone.
+func TestStartRefusesLocalOnlyDoltScopeWithoutUserBeforeTouchingPods(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	p.managedServiceHost, p.managedServicePort = "10.42.3.1", "3307"
+	addRunningPod(fake, "gc-test-agent", SanitizeLabel("gc-test-agent"))
+	err := p.Start(context.Background(), "gc-test-agent", runtime.Config{Command: "echo ready", Env: localOnlyPodEnv(nil)})
+	if !errors.Is(err, ErrPodDoltCredentialsUnconfigured) {
+		t.Fatalf("Start = %v, want ErrPodDoltCredentialsUnconfigured", err)
+	}
+	if len(fake.calls) != 0 {
+		t.Errorf("Start reached the cluster before refusing: %+v", fake.calls)
+	}
+	if _, ok := fake.pods["gc-test-agent"]; !ok {
+		t.Error("Start removed the existing Pod")
+	}
+}
+
+// TestStartIgnoresLocalOnlyCityStoreItDoesNotInitialize: a prebaked pod
+// never runs gc init for the City store, so a bd-owned City store with no
+// Dolt user does not refuse it.
+func TestStartIgnoresLocalOnlyCityStoreItDoesNotInitialize(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	p.prebaked = true
+	p.postStartSettle = 0
+	city := filepath.Join(t.TempDir(), "city")
+	env := sessionEnv(city)
+	env["GC_K8S_CITY_DOLT_LOCAL_ONLY"] = "1"
+	err := p.Start(context.Background(), "gc-test-agent", runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
+	if errors.Is(err, ErrPodDoltCredentialsUnconfigured) {
+		t.Fatalf("Start = %v; a prebaked pod does not initialize the City store", err)
+	}
+}
+
+// podBeadsInitScript runs initBeadsInPod against a fake and returns the
+// script it executed.
+func podBeadsInitScript(t *testing.T, env map[string]string, host, port string) string {
+	t.Helper()
+	fake := newFakeK8sOps()
+	cfg := runtime.Config{Env: env}
+	if err := initBeadsInPod(context.Background(), fake, "gc-test-pod", cfg, "/workspace", host, port); err != nil {
+		t.Fatalf("initBeadsInPod: %v", err)
+	}
+	for _, c := range fake.calls {
+		if c.method == "execInPod" && isPodBeadsInit(c.cmd) {
+			return c.cmd[2]
+		}
+	}
+	t.Fatal("initBeadsInPod ran no store init script")
+	return ""
+}
+
+// TestInitBeadsInPodSwitchesPodMetadataToServerModeBeforeBd: a staged
+// metadata.json can carry the controller's dolt_mode=proxied-server, in which
+// bd ignores the projected endpoint and starts a proxy and Dolt server of its
+// own. The pod's copy is switched to server mode after the identity checks
+// and before bd first reads it; a bd-owned scope also checks for a Dolt user
+// before bd runs.
+func TestInitBeadsInPodSwitchesPodMetadataToServerModeBeforeBd(t *testing.T) {
+	script := podBeadsInitScript(t, localOnlyPodEnv(map[string]string{"GC_DOLT_USER": "probe"}), "10.42.3.1", "3307")
+	order := []string{
+		"hosted Dolt database or project identity does not match session scope",
+		"python3 -c " + shellquote.Quote(podServerModeScript) + " .beads/metadata.json",
+		podDoltUserCheck,
+		"bd config get issue_prefix",
+	}
+	last := -1
+	for _, step := range order {
+		at := strings.Index(script, step)
+		if at < 0 {
+			t.Fatalf("store init script lacks %q:\n%s", step, script)
+		}
+		if at < last {
+			t.Fatalf("store init script runs %q out of order:\n%s", step, script)
+		}
+		last = at
+	}
+}
+
+// TestInitBeadsInPodChecksDoltUserOnlyForLocalOnlyScope: gc-managed and
+// external targets keep their earlier credential handling.
+func TestInitBeadsInPodChecksDoltUserOnlyForLocalOnlyScope(t *testing.T) {
+	env := runtimetest.WithheldManagedDoltEnv()
+	env["GC_BEADS_PREFIX"] = "demo"
+	env["GC_BEADS_PROJECT_ID"] = "project-demo"
+	env["GC_DOLT_DATABASE"] = "bd_demo"
+	env["GC_STORE_ROOT"] = "/workspace"
+	script := podBeadsInitScript(t, env, podManagedDoltHost, podManagedDoltPort)
+	if strings.Contains(script, podDoltUserCheck) {
+		t.Errorf("managed scope store init checks for a Dolt user:\n%s", script)
+	}
+	if !strings.Contains(script, shellquote.Quote(podServerModeScript)) {
+		t.Errorf("managed scope store init lacks the server-mode switch:\n%s", script)
+	}
+}
+
+// TestInitBeadsInPodScriptRunsBdAgainstServerModeMetadata executes the
+// generated store init script on a scratch copy of a controller's staged
+// proxied-server metadata, with a stand-in bd on PATH that records the
+// dolt_mode and Dolt user it starts with. bd must see server mode and the
+// user; without a user the script stops before bd runs. The scratch store
+// stands in for the pod's copy: the script edits only the files under its WD.
+func TestInitBeadsInPodScriptRunsBdAgainstServerModeMetadata(t *testing.T) {
+	for _, tool := range []string{"sh", "python3", "base64", "grep"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available", tool)
+		}
+	}
+	for name, tc := range map[string]struct {
+		user   string
+		wantOK bool
+	}{
+		"with user":    {user: "probe", wantOK: true},
+		"without user": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(store, ".beads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for rel, body := range map[string]string{
+				".beads/metadata.json": `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hq","project_id":"project-hq"}`,
+				".beads/config.yaml":   "",
+				".beads/identity.toml": "id = \"project-hq\"\n",
+			} {
+				if err := os.WriteFile(filepath.Join(store, rel), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bin := t.TempDir()
+			seen := filepath.Join(t.TempDir(), "bd-seen")
+			bd := "#!/bin/sh\n" +
+				`python3 -c 'import json,os; print(json.load(open(os.environ["BEADS_DIR"] + "/metadata.json"))["dolt_mode"])' > "$BD_SEEN"` + "\n" +
+				`echo "user=${BEADS_DOLT_SERVER_USER:-}" >> "$BD_SEEN"` + "\n" +
+				"echo hq\n"
+			if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(bd), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			script := podBeadsInitScript(t, localOnlyPodEnv(map[string]string{"GC_STORE_ROOT": store}), "10.42.3.1", "3307")
+			cmd := exec.Command("sh", "-c", script)
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "BEADS_") && !strings.HasPrefix(kv, "PATH=") {
+					cmd.Env = append(cmd.Env, kv)
+				}
+			}
+			cmd.Env = append(cmd.Env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "BD_SEEN="+seen)
+			if tc.user != "" {
+				cmd.Env = append(cmd.Env, "BEADS_DOLT_SERVER_USER="+tc.user)
+			}
+			out, err := cmd.CombinedOutput()
+			if !tc.wantOK {
+				if err == nil || !strings.Contains(string(out), "BEADS_DOLT_SERVER_USER is empty") {
+					t.Fatalf("init without a Dolt user = %v: %s; want a refusal naming BEADS_DOLT_SERVER_USER", err, out)
+				}
+				if _, statErr := os.Stat(seen); statErr == nil {
+					t.Fatal("bd ran without a Dolt user")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("store init script: %v: %s", err, out)
+			}
+			got, err := os.ReadFile(seen)
+			if err != nil {
+				t.Fatalf("bd did not run: %v", err)
+			}
+			if want := "server\nuser=probe\n"; string(got) != want {
+				t.Fatalf("bd started with %q, want %q", got, want)
+			}
+			data, err := os.ReadFile(filepath.Join(store, ".beads", "metadata.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var meta map[string]any
+			if err := json.Unmarshal(data, &meta); err != nil {
+				t.Fatalf("metadata.json after init: %v: %s", err, data)
+			}
+			if meta["dolt_mode"] != "server" || meta["dolt_server_host"] != "10.42.3.1" || meta["dolt_server_port"] != float64(3307) || meta["project_id"] != "project-hq" {
+				t.Fatalf("metadata.json after init = %v", meta)
+			}
+		})
+	}
+}
+
+// TestPodServerModeScriptRewritesOnlyProxiedServer runs the in-pod rewrite on
+// metadata files: proxied-server becomes server with every other field kept,
+// and any other mode is left byte-for-byte alone.
+func TestPodServerModeScriptRewritesOnlyProxiedServer(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	for name, tc := range map[string]struct {
+		in       string
+		wantMode string
+		rewrite  bool
+	}{
+		"proxied-server": {in: `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hq","project_id":"project-hq"}`, wantMode: "server", rewrite: true},
+		"mixed case":     {in: `{"dolt_mode":" Proxied-Server ","dolt_database":"hq"}`, wantMode: "server", rewrite: true},
+		"server":         {in: `{"dolt_mode":"server","dolt_database":"hq"}`},
+		"embedded":       {in: `{"dolt_mode":"embedded","dolt_database":"hq"}`},
+		"unset":          {in: `{"dolt_database":"hq"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "metadata.json")
+			if err := os.WriteFile(path, []byte(tc.in), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command(python, "-c", podServerModeScript, path).CombinedOutput(); err != nil {
+				t.Fatalf("server-mode script: %v: %s", err, out)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.rewrite {
+				if string(data) != tc.in {
+					t.Fatalf("metadata = %s, want it unchanged", data)
+				}
+				return
+			}
+			var got, want map[string]any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("rewritten metadata: %v: %s", err, data)
+			}
+			if err := json.Unmarshal([]byte(tc.in), &want); err != nil {
+				t.Fatal(err)
+			}
+			want["dolt_mode"] = tc.wantMode
+			if !maps.Equal(got, want) {
+				t.Fatalf("metadata = %v, want %v", got, want)
 			}
 		})
 	}

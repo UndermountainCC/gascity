@@ -296,6 +296,12 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return fmt.Errorf("resolving scoped store identity for session %q: %w", name, err)
 	}
 	ctrlCity := controllerCityPath(cfg.Env)
+	// Refuse a bd-owned scope with no Dolt user before any existing Pod is
+	// touched: its bd would log in to the pod Dolt endpoint as root. The City
+	// store counts only when this pod initializes it.
+	if err := requirePodDoltUser(forwardedEnv(cfg.Env, cfg.OperatorEnv), mirroredPodSecretEnv(p.secretEnv), !p.prebaked && ctrlCity != ""); err != nil {
+		return fmt.Errorf("starting session %q: %w", name, err)
+	}
 	var cityIdentity *podHostedDoltIdentity
 	if !p.prebaked && ctrlCity != "" {
 		identity, err := resolvePodHostedDoltIdentity(cfg.Env, "GC_K8S_CITY_", p.managedServiceHost, p.managedServicePort)
@@ -1822,9 +1828,38 @@ func writeRemoteStageInPod(ctx context.Context, ops k8sOps, podName, cityName, c
 	return err
 }
 
+// podServerModeScript rewrites the pod's copy of a scope's metadata.json from
+// dolt_mode=proxied-server to server and leaves every other mode alone. bd's
+// proxied-server mode never dials a configured endpoint: it starts a proxy and
+// a Dolt server of its own on a data directory the pod does not have, as root
+// with no password. In server mode bd dials BEADS_DOLT_SERVER_HOST/PORT as
+// BEADS_DOLT_SERVER_USER. It runs inside the pod, so the controller's
+// metadata.json is never touched.
+const podServerModeScript = `
+import json, os, sys
+path = sys.argv[1]
+with open(path) as f:
+    m = json.load(f)
+if str(m.get("dolt_mode", "")).strip().lower() == "proxied-server":
+    m["dolt_mode"] = "server"
+    with open(path + ".tmp", "w") as f:
+        json.dump(m, f, indent=2)
+    os.replace(path + ".tmp", path)
+`
+
+// podDoltUserCheck fails the pod's store init when bd would get no Dolt user
+// and fall back to root. The controller refuses a bd-owned scope with no Dolt
+// user source before creating the pod (requirePodDoltUser); this catches a
+// Secret that lacks the key, since secret_env references are optional.
+const podDoltUserCheck = `[ -n "${BEADS_DOLT_SERVER_USER:-}" ] || ` +
+	`{ echo 'no Dolt user in the pod: BEADS_DOLT_SERVER_USER is empty; check the Secret named by [session.k8s] secret_env for GC_DOLT_USER' >&2; exit 1; }; `
+
 // initBeadsInPod verifies the existing canonical hosted-Dolt scope before
 // updating only the pod-local server endpoint mirror. Missing or conflicting
-// state fails closed without initializing or mutating the hosted store.
+// state fails closed without initializing or mutating the hosted store. Before
+// bd runs, the pod's metadata copy leaves proxied-server mode for server mode
+// (podServerModeScript), and a bd-owned scope must carry a Dolt user
+// (podDoltUserCheck).
 func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string) error {
 	identity, err := resolvePodHostedDoltIdentity(cfg.Env, "", managedServiceHost, managedServicePort)
 	if err != nil {
@@ -1853,6 +1888,10 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 	doltHostB64 := base64.StdEncoding.EncodeToString([]byte(identity.Host))
 	doltPortB64 := base64.StdEncoding.EncodeToString([]byte(identity.Port))
 	storeRootB64 := base64.StdEncoding.EncodeToString([]byte(storeRoot))
+	userCheck := ""
+	if strings.TrimSpace(cfg.Env["GC_DOLT_LOCAL_ONLY"]) == "1" {
+		userCheck = podDoltUserCheck
+	}
 
 	initCmd := fmt.Sprintf(
 		`WD=$(echo '%s' | base64 -d) && PROJECT_ID=$(echo '%s' | base64 -d) && PREFIX=$(echo '%s' | base64 -d) && `+
@@ -1867,6 +1906,9 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 			`assert str(m.get("project_id", "")).strip() == sys.argv[3]' `+
 			`.beads/metadata.json "$DATABASE" "$PROJECT_ID" || `+
 			`{ echo 'hosted Dolt database or project identity does not match session scope' >&2; exit 1; }; `+
+			`python3 -c `+shellquote.Quote(podServerModeScript)+` .beads/metadata.json || `+
+			`{ echo 'cannot switch the pod copy of .beads/metadata.json to dolt_mode=server' >&2; exit 1; }; `+
+			userCheck+
 			`GOT_PREFIX=$(BEADS_DIR="$WD/.beads" bd config get issue_prefix 2>/dev/null) || exit 1; `+
 			`[ "$GOT_PREFIX" = "$PREFIX" ] || { echo 'hosted Dolt beads prefix does not match session scope' >&2; exit 1; }; `+
 			`python3 -c "import json,sys; m=json.load(open('.beads/metadata.json')); `+
