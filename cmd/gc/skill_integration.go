@@ -27,12 +27,46 @@ type materializationRuntime struct {
 }
 
 // cityMaterializationRuntime returns the materialization view of cfg's
-// [session] provider.
+// [session] provider, for the city-level passes that have no session name:
+// stage-1 materialization into scope roots, its MCP target claims, and the
+// doctor checks. Under hybrid it is the local leg's view for every agent.
+// Those passes must deliver whatever resolveTemplate promises a session
+// (sessionMaterializationRuntime), and a session's name, which routes it,
+// is only known at resolve time, so they write what the local leg needs
+// even for an agent whose sessions all route remote. A remote session's
+// prompt, PreStart and fingerprint keep the hybrid view.
 func cityMaterializationRuntime(cfg *config.City, cityPath string) materializationRuntime {
 	if cfg == nil {
 		return materializationRuntimeFor(nil, "", cityPath, "")
 	}
-	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, cfg.Session.Provider)
+	name := cfg.Session.Provider
+	if strings.TrimSpace(name) == "hybrid" {
+		_, local := hybridLegs(cfg.Session)
+		name = local.name
+	}
+	return materializationRuntimeFor(cfg, cfg.EffectiveCityName(), cityPath, name)
+}
+
+// sessionMaterializationRuntime returns the materialization view for the
+// session named sessionName when the session provider named provider runs
+// it. A hybrid session the router sends to its local leg (hybridRoutesRemote
+// on the same pattern and name) sees that leg's view, so it builds exactly
+// as it would under the leg's provider alone. A hybrid session routed to the
+// remote leg keeps the hybrid view, which no gate admits. cfg supplies the
+// city's [session] config; nil means none.
+func sessionMaterializationRuntime(cfg *config.City, cityName, cityPath, provider, sessionName string) materializationRuntime {
+	name := strings.TrimSpace(provider)
+	if name == "hybrid" {
+		var sc config.SessionConfig
+		if cfg != nil {
+			sc = cfg.Session
+		}
+		if !hybridRoutesRemote(hybridRemotePattern(sc), sessionName) {
+			_, local := hybridLegs(sc)
+			name = local.name
+		}
+	}
+	return materializationRuntimeFor(cfg, cityName, cityPath, name)
 }
 
 // materializationRuntimeFor returns the materialization view of a session
@@ -70,9 +104,10 @@ var (
 // filesystem, so it requires only that the agent's runtime read that host
 // filesystem — not that it execute PreStart. By registration today, tmux
 // (the default), subprocess, herdr and an exec runtime whose handshake
-// declares fs.host with locality=local guarantee it; acp, k8s, ssh:, hybrid
-// (whose sessions may route to k8s at spawn time) and every other exec
-// runtime do not.
+// declares fs.host with locality=local guarantee it; acp, k8s, ssh: and
+// every other exec runtime do not. hybrid itself does not either: callers
+// resolve a hybrid selection to the leg that runs the session first
+// (sessionMaterializationRuntime, cityMaterializationRuntime).
 //
 // Separate from isStage2EligibleSession, which also requires the runtime to
 // execute PreStart on the host.
@@ -98,9 +133,10 @@ func canStage1Materialize(rt materializationRuntime, agent *config.Agent) bool {
 // another filesystem (a pod, a container) gets it in the wrong place. By
 // registration today, tmux (the default), herdr and an exec runtime whose
 // handshake declares fs.host with locality=local qualify; subprocess reads
-// the host filesystem but does not execute PreStart; hybrid does not
-// qualify because a configured RemoteMatch routes some sessions to its
-// remote leg.
+// the host filesystem but does not execute PreStart. hybrid does not
+// qualify by name, because a configured RemoteMatch routes some sessions to
+// its remote leg: callers resolve a hybrid selection to the leg that runs
+// the session first (sessionMaterializationRuntime).
 //
 // Agent.Session == "acp" overrides the city-level runtime per agent: even in
 // a tmux city, an ACP agent is ineligible because the session runs
