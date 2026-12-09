@@ -277,8 +277,10 @@ func TestSessionHandlePendingStatusOnInteractiveBackendIsUnchanged(t *testing.T)
 		wantSupported bool
 		wantProbes    map[string]int
 	}{
-		{scenario: "active running attached", wantPending: true, wantSupported: true,
-			wantProbes: map[string]int{"IsRunning": 1, "IsAttached": 1, "GetLastActivity": 1, "Pending": 1}},
+		{
+			scenario: "active running attached", wantPending: true, wantSupported: true,
+			wantProbes: map[string]int{"IsRunning": 1, "IsAttached": 1, "GetLastActivity": 1, "Pending": 1},
+		},
 		{scenario: "stale active runtime gone", wantProbes: map[string]int{"IsRunning": 1}},
 		{scenario: "suspended", wantProbes: map[string]int{}},
 		{scenario: "asleep", wantProbes: map[string]int{}},
