@@ -123,3 +123,36 @@ func TestWrapRejectsALeafMissingAForwardedInterface(t *testing.T) {
 		t.Errorf("Wrap(k8s profile) = %v, want nil", err)
 	}
 }
+
+// scopedLeaf is a leaf that keeps observation scopes.
+type scopedLeaf struct {
+	forwarded
+	events []string
+}
+
+func (s *scopedLeaf) OpenObservationScope() func() {
+	s.events = append(s.events, "open")
+	return func() { s.events = append(s.events, "close") }
+}
+
+func (s *scopedLeaf) ForgetObservation(name string) { s.events = append(s.events, "forget "+name) }
+
+// The leg forwards the k8s leaf's observation scope, so the scope the
+// controller opens over the hybrid reaches the pods.
+func TestLegForwardsObservationScope(t *testing.T) {
+	leaf := &scopedLeaf{forwarded: runtime.NewFakeProfile(runtime.ProfileK8s, runtime.FullFake{Fake: runtime.NewFake()}).(forwarded)}
+	leg, err := Wrap(leaf, New(Config{HerdrSession: testSession, Namespace: "gc"}))
+	if err != nil {
+		t.Fatalf("Wrap: %v", err)
+	}
+	runtime.OpenObservationScope(leg)()
+	runtime.ForgetObservation(leg, "pod-worker")
+	if want := []string{"open", "close", "forget pod-worker"}; !slices.Equal(leaf.events, want) {
+		t.Fatalf("leaf saw %v, want %v", leaf.events, want)
+	}
+
+	// A leaf without scopes: the leg opens nothing.
+	plain := newHarness(t)
+	plain.leg.OpenObservationScope()()
+	plain.leg.ForgetObservation("pod-worker")
+}

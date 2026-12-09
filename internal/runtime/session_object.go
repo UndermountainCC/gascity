@@ -86,7 +86,9 @@ type FreshLivenessObserver interface {
 // provider without [FreshLivenessObserver] answers from
 // [ObserveLivenessWithError]: acp and subprocess probe their control socket on
 // every call, so that read is already fresh. A provider that caches must
-// implement the capability before v2 reads it.
+// implement the capability before v2 reads it. A read an open observation
+// scope keeps ([ObservationScopeProvider]) is dropped first, so the fallback
+// reads the runtime.
 func ObserveLivenessSince(sp Provider, name string, processNames []string, since time.Time) (Liveness, error) {
 	if sp == nil || strings.TrimSpace(name) == "" {
 		return Liveness{}, nil
@@ -95,5 +97,6 @@ func ObserveLivenessSince(sp Provider, name string, processNames []string, since
 		obs, err := observer.ObserveLivenessSince(name, processNames, since)
 		return normalizeLiveness(obs), err
 	}
+	ForgetObservation(sp, name)
 	return ObserveLivenessWithError(sp, name, processNames)
 }
