@@ -641,6 +641,86 @@ func assertPodEntries(t *testing.T, ops *capturingStageOps, excluded []string, k
 	}
 }
 
+// Every cityTemplateBackupGlobs entry is a well-formed filepath.Match pattern,
+// so isCityTemplateBackup never meets a pattern error.
+func TestCityTemplateBackupGlobsAreValid(t *testing.T) {
+	for _, glob := range cityTemplateBackupGlobs {
+		if _, err := filepath.Match(glob, "probe"); err != nil {
+			t.Errorf("cityTemplateBackupGlobs entry %q: %v", glob, err)
+		}
+	}
+}
+
+// The city template copy leaves out stray backups (cityTemplateBackupGlobs),
+// files or directories, at the city root and at any depth, and keeps names
+// that only look like them.
+func TestInitCityInPodLeavesOutStrayBackups(t *testing.T) {
+	city := t.TempDir()
+	writeTestTree(t, city, map[string]string{
+		// Excluded: backups at the root.
+		".respaldo-city.toml-20261209":   "respaldo",
+		"city.toml.bak":                  "bak",
+		"pack.toml.bak.1":                "bak dot",
+		"city.toml.bak-20261209T1200Z":   "bak dash",
+		".local.pyyaml-6.0":              "local leftover",
+		".respaldo-agents/worker/a.toml": "respaldo dir",
+		"formulas.bak/f.toml":            "bak dir",
+		// Excluded: backups nested in the city and in a rig.
+		"agents/worker/.respaldo-agent.toml": "nested respaldo",
+		"agents/worker/agent.toml.bak":       "nested bak",
+		"formulas/f.toml.bak.2":              "nested bak dot",
+		"rigs/team/src/main.go.bak-old":      "rig bak dash",
+		"rigs/team/.local.cache/blob":        "rig local dir",
+		".gc/cache/packs/p/pack.toml.bak":    "kept runtime path bak",
+		// Kept: names that only look like backups.
+		"city.toml":                   "[workspace]\n",
+		"bakery.toml":                 "bakery",
+		"formulas/review.baking.toml": "baking",
+		"assets/bak.txt":              "bak stem",
+		"assets/notes.backup":         "backup suffix",
+		"assets/respaldo-notes.md":    "no leading dot",
+		"city.local.toml":             "local infix",
+		".localrc":                    "local prefix without dot",
+		"rigs/team/.local/share/x":    "dot-local dir",
+		".gc/cache/packs/p/pack.toml": "cached pack",
+	})
+
+	ops := newCapturingStageOps()
+	if err := initCityInPod(context.Background(), ops, "pod", city, "", nil, io.Discard); err != nil {
+		t.Fatalf("initCityInPod: %v", err)
+	}
+
+	const dst = "/tmp/city-src/"
+	excluded := []string{
+		dst + ".respaldo-city.toml-20261209",
+		dst + "city.toml.bak",
+		dst + "pack.toml.bak.1",
+		dst + "city.toml.bak-20261209T1200Z",
+		dst + ".local.pyyaml-6.0",
+		dst + ".respaldo-agents",
+		dst + "formulas.bak",
+		dst + "agents/worker/.respaldo-agent.toml",
+		dst + "agents/worker/agent.toml.bak",
+		dst + "formulas/f.toml.bak.2",
+		dst + "rigs/team/src/main.go.bak-old",
+		dst + "rigs/team/.local.cache",
+		dst + ".gc/cache/packs/p/pack.toml.bak",
+	}
+	kept := map[string]string{
+		dst + "city.toml":                   "[workspace]\n",
+		dst + "bakery.toml":                 "bakery",
+		dst + "formulas/review.baking.toml": "baking",
+		dst + "assets/bak.txt":              "bak stem",
+		dst + "assets/notes.backup":         "backup suffix",
+		dst + "assets/respaldo-notes.md":    "no leading dot",
+		dst + "city.local.toml":             "local infix",
+		dst + ".localrc":                    "local prefix without dot",
+		dst + "rigs/team/.local/share/x":    "dot-local dir",
+		dst + ".gc/cache/packs/p/pack.toml": "cached pack",
+	}
+	assertPodEntries(t, ops, excluded, kept)
+}
+
 // The city template copy never carries Dolt server state (data dirs, logs,
 // the grant store), bd backups, or the controller's .gc runtime state, and
 // still carries the config gc init --from and the pod's stores need.

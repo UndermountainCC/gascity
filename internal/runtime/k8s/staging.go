@@ -278,13 +278,46 @@ var cityTemplateKeptRuntimePaths = []string{
 	citylayout.RuntimeRoot + "/site.toml",
 }
 
+// cityTemplateBackupGlobs are base-name globs (filepath.Match syntax) for the
+// stray backups people and tools leave in a city dir: .respaldo-* copies,
+// *.bak files with or without a suffix after a dot or dash, and .local.*
+// leftovers. The city template copy leaves out a file or directory whose base
+// name matches one, at any depth, so nobody's leftovers reach pods through gc
+// init --from. The globs stay narrow: "bakery.toml", "review.baking.toml" and
+// "city.local.toml" are kept. The only matching file gc or a pack reads back
+// is the core pack's jsonl-export state backup, under .gc/runtime, which the
+// copy leaves out anyway.
+var cityTemplateBackupGlobs = []string{
+	".respaldo-*",
+	"*.bak",
+	"*.bak.*",
+	"*.bak-*",
+	".local.*",
+}
+
+// isCityTemplateBackup reports whether base matches a cityTemplateBackupGlobs
+// entry. The globs are well formed (TestCityTemplateBackupGlobsAreValid), so
+// filepath.Match never reports an error for them.
+func isCityTemplateBackup(base string) bool {
+	for _, glob := range cityTemplateBackupGlobs {
+		if ok, err := filepath.Match(glob, base); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
 // skipCityTemplateState is the rule for the city template copy into
 // /tmp/city-src. Besides Dolt server state at any depth (skipPodDoltState), it
-// leaves out the city's bd backup artifacts (.dolt-backup, a copy of every
-// bead database), Dolt's global config dir (.dolt), and the .gc runtime root
-// except cityTemplateKeptRuntimePaths.
+// leaves out stray backups at any depth (cityTemplateBackupGlobs), the city's
+// bd backup artifacts (.dolt-backup, a copy of every bead database), Dolt's
+// global config dir (.dolt), and the .gc runtime root except
+// cityTemplateKeptRuntimePaths.
 func skipCityTemplateState(rel string, isDir bool) bool {
 	if skipPodDoltState(rel, isDir) {
+		return true
+	}
+	if isCityTemplateBackup(filepath.Base(rel)) {
 		return true
 	}
 	slashRel := filepath.ToSlash(rel)
