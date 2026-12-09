@@ -21,6 +21,7 @@ go_test(
         "conformance_test.go",
         "fence_test.go",
         "hybrid_test.go",
+        "liveness_unknown_test.go",
         "nudge_keyed_test.go",
         "respond_fence_test.go",
         "router_test.go",
