@@ -558,6 +558,12 @@ func canonicalScopeDoltTarget(cityPath, scopeRoot string) (contract.DoltConnecti
 // k8sSessionStoreIdentityEnv projects the canonical identity for one session's
 // selected store scope. It is called with the scope-specific backend env, never
 // from controller process env, so a rig worker cannot inherit the HQ identity.
+//
+// A Dolt store whose projection carries no endpoint at all, because bd owns
+// its server on the controller host (a proxied-server or direct-local scope),
+// also gets GC_DOLT_LOCAL_ONLY=1: a pod cannot reach that server, and the
+// marker tells the k8s adapter to project the operator-configured pod
+// endpoint instead of reading the empty target as a scope without Dolt.
 func k8sSessionStoreIdentityEnv(cityPath, scopeRoot string, cfg *config.City, backendEnv map[string]string) (map[string]string, error) {
 	scopeRoot = filepath.Clean(scopeRoot)
 	identity := map[string]string{
@@ -583,8 +589,16 @@ func k8sSessionStoreIdentityEnv(cityPath, scopeRoot string, cfg *config.City, ba
 	// A withheld managed-local target has no endpoint here but still projects a
 	// hosted endpoint into the pod, so it needs the same store identity.
 	managedLocal := strings.TrimSpace(backendEnv["GC_DOLT_MANAGED_LOCAL"]) == "1"
+	localOnly := false
 	if host == "" && port == "" && !managedLocal {
-		return identity, nil
+		var err error
+		localOnly, err = scopeIsEndpointlessDoltStore(cityPath, scopeRoot)
+		if err != nil {
+			return nil, err
+		}
+		if !localOnly {
+			return identity, nil
+		}
 	}
 	if host != "" && port == "" {
 		return nil, fmt.Errorf("hosted Dolt scope %q has a host without a port", scopeRoot)
@@ -639,7 +653,28 @@ func k8sSessionStoreIdentityEnv(cityPath, scopeRoot string, cfg *config.City, ba
 	identity["GC_BEADS_PROJECT_ID"] = projectID
 	identity["GC_BEADS_PREFIX"] = prefix
 	identity["GC_DOLT_DATABASE"] = database
+	if localOnly {
+		identity["GC_DOLT_LOCAL_ONLY"] = "1"
+	}
 	return identity, nil
+}
+
+// scopeIsEndpointlessDoltStore reports whether a scope whose session
+// projection resolved no Dolt host or port is still a Dolt store of the bd
+// store contract, rather than a scope without Dolt (a file or doltlite store,
+// or no beads metadata at all).
+func scopeIsEndpointlessDoltStore(cityPath, scopeRoot string) (bool, error) {
+	if !providerUsesBdStoreContract(rawBeadsProviderForScope(scopeRoot, cityPath)) {
+		return false, nil
+	}
+	if scopeBackendIsDoltlite(cityPath, scopeRoot) {
+		return false, nil
+	}
+	metadata, ok, err := contract.LoadMetadataState(fsys.OSFS{}, scopeMetadataJSONPath(scopeRoot))
+	if err != nil {
+		return false, fmt.Errorf("scope %q Dolt metadata: %w", scopeRoot, err)
+	}
+	return ok && contract.IsDoltBackend(metadata.Backend), nil
 }
 
 func readMetadataProjectID(metadataPath string) (string, bool, error) {
