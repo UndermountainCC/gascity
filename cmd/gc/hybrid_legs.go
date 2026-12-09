@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -70,4 +71,33 @@ func validateHybridLeg(reg *registry.Registry, leg hybridLeg) error {
 		return nil
 	}
 	return fmt.Errorf("[session.hybrid] %s = %q: %s", leg.key, leg.name, reason)
+}
+
+// hybridRemotePattern returns the substring that routes a hybrid session to
+// its remote leg: GC_HYBRID_REMOTE_MATCH when it is set and non-empty, else
+// [session] remote_match. An empty result routes every session local.
+func hybridRemotePattern(sc config.SessionConfig) string {
+	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
+		return v
+	}
+	return sc.RemoteMatch
+}
+
+// hybridRoutesRemote reports whether the hybrid provider sends the session
+// named name to its remote leg under pattern (see hybridRemotePattern). The
+// hybrid router (newHybridProvider) and the per-session environment
+// (resolveTemplate) both use it, so a session's environment always matches
+// the leg it runs on.
+func hybridRoutesRemote(pattern, name string) bool {
+	return pattern != "" && strings.Contains(name, pattern)
+}
+
+// hybridSessionLegName returns the runtime name of the leg the hybrid
+// provider configured by sc routes the session named name to.
+func hybridSessionLegName(sc config.SessionConfig, name string) string {
+	remote, local := hybridLegs(sc)
+	if hybridRoutesRemote(hybridRemotePattern(sc), name) {
+		return remote.name
+	}
+	return local.name
 }

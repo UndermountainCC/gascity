@@ -1447,12 +1447,9 @@ func newHybridProvider(reg *registry.Registry, sc config.SessionConfig, cityName
 			remote = leg
 		}
 	}
-	pattern := sc.RemoteMatch
-	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
-		pattern = v
-	}
+	pattern := hybridRemotePattern(sc)
 	return sessionhybrid.New(local, remote, func(name string) bool {
-		return pattern != "" && strings.Contains(name, pattern)
+		return hybridRoutesRemote(pattern, name)
 	}), nil
 }
 
