@@ -559,8 +559,9 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	prompt = composeStartupPrompt(beacon, prompt, suppressStartupPrompt)
 
 	// The session runtime as the skill/MCP materialization gates read it
-	// (steps 9b, 11b, 11c).
-	materializationRT := materializationRuntimeFor(p.city, p.cityName, p.cityPath, p.sessionProvider)
+	// (steps 9b, 11b, 11c). Under hybrid it is the leg the router sends this
+	// session to, decided on the same session name as podSession above.
+	materializationRT := sessionMaterializationRuntime(p.city, p.cityName, p.cityPath, p.sessionProvider, sessName)
 
 	// Step 9b: Append the assigned-skills appendix when the agent
 	// has a vendor sink, hasn't opted out, AND the runtime actually
@@ -576,10 +577,10 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	//     session PreStart invokes `gc internal materialize-skills`
 	//     into the session workdir before the agent starts.
 	//
-	// Agents for which neither path delivers (ACP, k8s, hybrid,
-	// subprocess with WorkDir ≠ scope root — because subprocess
-	// doesn't execute PreStart) get no appendix; we'd be lying to
-	// them. Discovered via the pass-1 Codex review.
+	// Agents for which neither path delivers (ACP, k8s, a hybrid session
+	// routed to its remote leg, subprocess with WorkDir ≠ scope root —
+	// because subprocess doesn't execute PreStart) get no appendix; we'd
+	// be lying to them. Discovered via the pass-1 Codex review.
 	if !suppressStartupPrompt && effectiveInjectAssignedSkills(cfgAgent) {
 		wsProvider := ""
 		if p.workspace != nil {
@@ -747,9 +748,10 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// entry is a Restart input present only while the agent has a skill,
 	// so a non-scope-root agent drains once when its first skill is added
 	// or its last removed, a shared catalog that loads empty included.
-	// Stage-2 ineligible runtimes (subprocess/acp/k8s/hybrid/...) get
-	// neither — the materializer cannot reach them, so spurious
-	// fingerprint drift would cause pointless drain-restart cycles.
+	// Stage-2 ineligible runtimes (subprocess/acp/k8s/a remote-routed
+	// hybrid session/...) get neither — the materializer cannot reach
+	// them, so spurious fingerprint drift would cause pointless
+	// drain-restart cycles.
 	if isStage2EligibleSession(materializationRT, cfgAgent) {
 		scopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
 		canonWorkDir := canonicaliseFilePath(workDir, p.cityPath)
