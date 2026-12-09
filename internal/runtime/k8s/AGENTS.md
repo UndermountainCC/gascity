@@ -48,10 +48,16 @@ The city template copy into `/tmp/city-src` (`initCityInPod`) also leaves out:
 
 - `.dolt-backup` (bd backups of every database) and `.dolt` at the city root;
 - the whole `.gc` runtime root, except `cityTemplateKeptRuntimePaths`
-  (`.gc/cache`, `.gc/system`, `.gc/site.toml`).
+  (`.gc/cache`, `.gc/system`, `.gc/site.toml`);
+- stray backups, files or directories at any depth whose base name matches
+  `cityTemplateBackupGlobs`: `.respaldo-*`, `*.bak`, `*.bak.*`, `*.bak-*`,
+  `.local.*`. Keep the globs narrow so look-alikes such as `bakery.toml` or
+  `city.local.toml` still reach the pod; before widening one, check that no
+  file gc or a pack reads from a city dir matches it.
 
 `gc init --from` never copies `.gc` or any `.beads` into the pod's city
 (`initFromSkip` in `cmd/gc/cmd_init.go`). Change the rule in `staging.go`
 (`skipPodDoltState`, `skipCityTemplateState`) and nowhere else; the
-`TestInitCityInPodLeavesOutDoltAndRuntimeState` test pins it. Each start logs
+`TestInitCityInPodLeavesOutDoltAndRuntimeState` and
+`TestInitCityInPodLeavesOutStrayBackups` tests pin it. Each start logs
 the template payload (`gc: k8s: copied city template ...: N entries, B bytes`).
