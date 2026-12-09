@@ -566,7 +566,10 @@ func cmdStopBodyWithoutSuccessExtendingCap(cityPath string, cfg *config.City, fo
 	stopResult := tryStopControllerWithForce(cityPath, stdout, force)
 	switch stopResult.outcome {
 	case controllerStopAcknowledged:
-		ownership, err := acquireStoppedControllerOwnership(cityPath, cfg.Daemon.ShutdownTimeoutDuration()+15*time.Second)
+		// Wait as long as the controller's own shutdown can take: giving up
+		// sooner leaves it mid-shutdown, before the pass that stops the
+		// sessions that survived the interrupt.
+		ownership, err := acquireStoppedControllerOwnership(cityPath, controllerShutdownBudget(cfg, force))
 		if err != nil {
 			fmt.Fprintf(stderr, "gc stop: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1

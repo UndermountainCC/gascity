@@ -386,18 +386,79 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		agentEnv["GC_BIN"] = exe
 	}
-	sessionBackendEnv, err := sessionBackendEnvWithError(p.cityPath, rigRoot, p.rigs)
+	storeScopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
+	sessionRigRoot := rigRoot
+	// A session that lands in a pod needs the store identity pods verify. Under
+	// hybrid only the sessions routed to a k8s leg do: every other session
+	// gets exactly the environment its local leg would give it on its own.
+	var sessionCfg config.SessionConfig
+	if p.city != nil {
+		sessionCfg = p.city.Session
+	}
+	podSession := sessionLandsInK8sPod(effectiveSessionProvider(cfgAgent.Session, p.sessionProvider), sessionCfg, sessName) ||
+		(strings.TrimSpace(cfgAgent.Session) == "" && sessionLandsInK8sPod(strings.TrimSpace(os.Getenv("GC_SESSION")), sessionCfg, sessName))
+	if podSession {
+		if samePath(storeScopeRoot, p.cityPath) {
+			sessionRigRoot = ""
+		} else {
+			sessionRigRoot = storeScopeRoot
+		}
+	}
+	sessionBackendEnv, err := sessionBackendEnvWithError(p.cityPath, sessionRigRoot, p.rigs)
 	if err != nil {
 		return TemplateParams{}, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
 	}
 	for key, value := range sessionBackendEnv {
 		agentEnv[key] = value
 	}
+	if podSession {
+		storeIdentityEnv, err := k8sSessionStoreIdentityEnv(p.cityPath, storeScopeRoot, p.city, sessionBackendEnv)
+		if err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: resolving Kubernetes store identity: %w", qualifiedName, err)
+		}
+		for key, value := range storeIdentityEnv {
+			agentEnv[key] = value
+		}
+
+		cityBackendEnv := sessionBackendEnv
+		if !samePath(storeScopeRoot, p.cityPath) {
+			cityBackendEnv, err = sessionBackendEnvWithError(p.cityPath, "", p.rigs)
+			if err != nil {
+				return TemplateParams{}, fmt.Errorf("agent %q: building City session backend env: %w", qualifiedName, err)
+			}
+		}
+		cityIdentityEnv, err := k8sSessionStoreIdentityEnv(p.cityPath, p.cityPath, p.city, cityBackendEnv)
+		if err != nil {
+			return TemplateParams{}, fmt.Errorf("agent %q: resolving Kubernetes City store identity: %w", qualifiedName, err)
+		}
+		for _, key := range []string{"GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE", "GC_STORE_ROOT", "GC_STORE_SCOPE"} {
+			agentEnv["GC_K8S_CITY_"+strings.TrimPrefix(key, "GC_")] = cityIdentityEnv[key]
+		}
+		cityHost := strings.TrimSpace(cityBackendEnv["GC_DOLT_HOST"])
+		cityPort := strings.TrimSpace(cityBackendEnv["GC_DOLT_PORT"])
+		if cityHost == "" {
+			cityHost = strings.TrimSpace(cityBackendEnv["BEADS_DOLT_SERVER_HOST"])
+		}
+		if cityPort == "" {
+			cityPort = strings.TrimSpace(cityBackendEnv["BEADS_DOLT_SERVER_PORT"])
+		}
+		agentEnv["GC_K8S_CITY_DOLT_HOST"] = cityHost
+		agentEnv["GC_K8S_CITY_DOLT_PORT"] = cityPort
+		agentEnv["GC_K8S_CITY_DOLT_MANAGED_LOCAL"] = strings.TrimSpace(cityBackendEnv["GC_DOLT_MANAGED_LOCAL"])
+		if cityIdentityEnv["GC_DOLT_LOCAL_ONLY"] == "1" {
+			agentEnv["GC_K8S_CITY_DOLT_LOCAL_ONLY"] = "1"
+		}
+	}
 	if rigName != "" {
 		agentEnv["GC_RIG"] = rigName
 		agentEnv["GC_RIG_ROOT"] = rigRoot
 		agentEnv["BEADS_DIR"] = filepath.Join(rigRoot, ".beads")
 		agentEnv["GC_BEADS_SCOPE_ROOT"] = rigRoot
+	}
+	if podSession {
+		agentEnv["GC_BEADS_SCOPE_ROOT"] = storeScopeRoot
+		agentEnv["GC_STORE_ROOT"] = storeScopeRoot
+		agentEnv["BEADS_DIR"] = filepath.Join(storeScopeRoot, ".beads")
 	}
 	// An agent's own env BEADS_DIR replaces the generated value. Every bd gc
 	// routes to a store (gc bd, the stores gc opens) pins BEADS_DIR to that
@@ -438,8 +499,9 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// context, so the default-branch probe — up to three git subprocesses when
 	// the rig records no default_branch — is only worth running when there is a
 	// prompt template to render.
+	promptTemplate := startupPromptTemplate(p.city, cfgAgent)
 	defaultBranch := ""
-	if cfgAgent.PromptTemplate != "" {
+	if promptTemplate != "" {
 		defaultBranch = p.defaultBranch(rigName, workDir)
 	}
 	topo := config.QueryTopology{}
@@ -463,7 +525,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// on a city with configured rigs and asks no storage route. SlingQuery is
 	// not a discovery reader and keeps the raw topology.
 	promptTopo := promptQueryTopology(topo, cfgAgent, p.rigs)
-	prompt = renderPrompt(p.fs, p.cityPath, p.cityName, cfgAgent.PromptTemplate, PromptContext{
+	prompt = renderPrompt(p.fs, p.cityPath, p.cityName, promptTemplate, PromptContext{
 		CityRoot:                p.cityPath,
 		AgentName:               qualifiedName,
 		TemplateName:            cfgAgent.Name,
@@ -497,8 +559,9 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	prompt = composeStartupPrompt(beacon, prompt, suppressStartupPrompt)
 
 	// The session runtime as the skill/MCP materialization gates read it
-	// (steps 9b, 11b, 11c).
-	materializationRT := materializationRuntimeFor(p.city, p.cityName, p.cityPath, p.sessionProvider)
+	// (steps 9b, 11b, 11c). Under hybrid it is the leg the router sends this
+	// session to, decided on the same session name as podSession above.
+	materializationRT := sessionMaterializationRuntime(p.city, p.cityName, p.cityPath, p.sessionProvider, sessName)
 
 	// Step 9b: Append the assigned-skills appendix when the agent
 	// has a vendor sink, hasn't opted out, AND the runtime actually
@@ -514,10 +577,10 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	//     session PreStart invokes `gc internal materialize-skills`
 	//     into the session workdir before the agent starts.
 	//
-	// Agents for which neither path delivers (ACP, k8s, hybrid,
-	// subprocess with WorkDir ≠ scope root — because subprocess
-	// doesn't execute PreStart) get no appendix; we'd be lying to
-	// them. Discovered via the pass-1 Codex review.
+	// Agents for which neither path delivers (ACP, k8s, a hybrid session
+	// routed to its remote leg, subprocess with WorkDir ≠ scope root —
+	// because subprocess doesn't execute PreStart) get no appendix; we'd
+	// be lying to them. Discovered via the pass-1 Codex review.
 	if !suppressStartupPrompt && effectiveInjectAssignedSkills(cfgAgent) {
 		wsProvider := ""
 		if p.workspace != nil {
@@ -685,9 +748,10 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	// entry is a Restart input present only while the agent has a skill,
 	// so a non-scope-root agent drains once when its first skill is added
 	// or its last removed, a shared catalog that loads empty included.
-	// Stage-2 ineligible runtimes (subprocess/acp/k8s/hybrid/...) get
-	// neither — the materializer cannot reach them, so spurious
-	// fingerprint drift would cause pointless drain-restart cycles.
+	// Stage-2 ineligible runtimes (subprocess/acp/k8s/a remote-routed
+	// hybrid session/...) get neither — the materializer cannot reach
+	// them, so spurious fingerprint drift would cause pointless
+	// drain-restart cycles.
 	if isStage2EligibleSession(materializationRT, cfgAgent) {
 		scopeRoot := agentScopeRoot(cfgAgent, p.cityPath, p.rigs)
 		canonWorkDir := canonicaliseFilePath(workDir, p.cityPath)
@@ -1105,3 +1169,19 @@ func prependStartupPromptToNudge(prompt, nudge string) string {
 }
 
 const startupPromptNudgeSeparator = "\n\n---\n\n"
+
+// sessionLandsInK8sPod reports whether the session named sessionName starts
+// in a generated Kubernetes pod when the session provider named provider runs
+// it. Every k8s session does. A hybrid session does only when the hybrid
+// router sends it to a k8s leg (hybridSessionLegName, the same remote pattern
+// and match the router uses); sc is the city's [session] config.
+func sessionLandsInK8sPod(provider string, sc config.SessionConfig, sessionName string) bool {
+	switch provider {
+	case "k8s":
+		return true
+	case "hybrid":
+		return hybridSessionLegName(sc, sessionName) == "k8s"
+	default:
+		return false
+	}
+}

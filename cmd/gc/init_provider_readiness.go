@@ -42,6 +42,11 @@ type initProviderTarget struct {
 
 func finalizeInit(cityPath string, stdout, stderr io.Writer, opts initFinalizeOptions) int {
 	EnsureBuiltinRuntimeAssets(cityPath, os.Stderr) //nolint:errcheck // best-effort; needed before dependency and provider checks
+	// Mint before any check that can stop init so a retried init reuses the id.
+	if err := mintCityDoltDatabaseID(cityPath); err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", opts.commandName, err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// Record the selected provider owner before any dependency or readiness
 	// work. Either path can fail after the scaffold exists; a later gc start
 	// must therefore see the same pending topology rather than seed a legacy
@@ -696,6 +701,12 @@ const (
 // Conditioning is not bypassing. A dependency the selected configuration
 // actually uses is still required and still fails the same way; what changes
 // is that the requirement follows the selection.
+//
+// The site is part of the selection. A remote stage (a K8S pod or SSH host
+// copy of the controller's city, see remote_stage.go) runs only the remote
+// leg of a hybrid city; the local leg's sessions run on the controller host.
+// So on a remote stage the hybrid local leg's backend (herdr, or tmux for the
+// default local leg) is not required, while on the controller host it is.
 func checkHardDependencies(cityPath string) []missingDep {
 	type dep struct {
 		name        string
@@ -714,13 +725,14 @@ func checkHardDependencies(cityPath string) []missingDep {
 		bdRequiredVersion = bdFreshProviderMinVersion
 	}
 	selectionCfg, selectionCfgOK := initSessionSelectionConfig(cityPath)
-	runtimes := sessionRuntimeNamesFromConfig(selectionCfg, selectionCfgOK)
+	remoteStage := hardDependencySiteIsRemoteStage(cityPath)
+	runtimes := sessionRuntimeNamesForSite(selectionCfg, selectionCfgOK, remoteStage)
 
 	deps := []dep{
 		{
 			name:        "tmux",
 			installHint: "https://github.com/tmux/tmux/wiki/Installing",
-			condition:   func() bool { return selectionResolvesToTmux(runtimes, selectionCfg) },
+			condition:   func() bool { return selectionResolvesToTmuxForSite(runtimes, selectionCfg, remoteStage) },
 		},
 		{
 			name:        "herdr",
@@ -818,6 +830,22 @@ func checkHardDependencies(cityPath string) []missingDep {
 	return missing
 }
 
+// hardDependencySiteIsRemoteStage reports whether the dependency check for
+// cityPath runs on a remote stage: this gc init was given --remote-stage, the
+// process runs in a pod's remote-stage environment (initCityInPod passes no
+// --remote-stage), or cityPath carries a readable remote-stage record.
+//
+// A record that exists but cannot be read counts as the controller host
+// here. That can only over-require a dependency, never under-require one;
+// the storage gate still refuses such a directory as a remote stage.
+func hardDependencySiteIsRemoteStage(cityPath string) bool {
+	if initFromStagesARemoteCity() {
+		return true
+	}
+	_, staged, err := readRemoteStage(cityPath)
+	return err == nil && staged
+}
+
 // initSessionSelectionConfig loads the config that decides this city's
 // session runtime selection. It prefers the composed config, so agents and
 // pack-declared runtimes that arrive through includes and imports are seen as
@@ -851,6 +879,16 @@ func citySessionRuntimeNames(cityPath string) map[string]bool {
 // remote, default tmux and k8s) are added too, so a leg's backend is required
 // the same way a direct selection of it would be.
 func sessionRuntimeNamesFromConfig(cfg *config.City, ok bool) map[string]bool {
+	return sessionRuntimeNamesForSite(cfg, ok, false)
+}
+
+// sessionRuntimeNamesForSite is sessionRuntimeNamesFromConfig for the site
+// the selection is resolved on. On a remote stage a hybrid selection adds only
+// its remote leg: the local leg runs on the controller host, not on the stage.
+// A name the local leg shares with another selection (the city provider, an
+// agent's session override, or the remote leg) is still added by that
+// selection.
+func sessionRuntimeNamesForSite(cfg *config.City, ok, remoteStage bool) map[string]bool {
 	names := map[string]bool{}
 	add := func(raw string) {
 		name := strings.TrimSpace(raw)
@@ -878,7 +916,9 @@ func sessionRuntimeNamesFromConfig(cfg *config.City, ok bool) map[string]bool {
 	if names["hybrid"] {
 		remote, local := hybridLegs(cfg.Session)
 		add(remote.name)
-		add(local.name)
+		if !remoteStage {
+			add(local.name)
+		}
 	}
 	return names
 }
@@ -907,6 +947,14 @@ func sessionRuntimeNamesFromConfig(cfg *config.City, ok bool) map[string]bool {
 // membership would misread those real providers as unresolved and demand tmux
 // for them.
 func selectionResolvesToTmux(names map[string]bool, cfg *config.City) bool {
+	return selectionResolvesToTmuxForSite(names, cfg, false)
+}
+
+// selectionResolvesToTmuxForSite is selectionResolvesToTmux for the site the
+// selection is resolved on. On a remote stage a "hybrid" selection needs tmux
+// only when its remote leg runs on tmux; its local leg runs on the controller
+// host.
+func selectionResolvesToTmuxForSite(names map[string]bool, cfg *config.City, remoteStage bool) bool {
 	reg, err := runtimeRegistryForCity(cfg)
 	if err != nil || reg == nil {
 		reg = buildRuntimeRegistry()
@@ -915,7 +963,7 @@ func selectionResolvesToTmux(names map[string]bool, cfg *config.City) bool {
 		if name == "tmux" {
 			return true
 		}
-		if name == "hybrid" && hybridLegsResolveToTmux(cfg) {
+		if name == "hybrid" && hybridLegsResolveToTmux(cfg, remoteStage) {
 			return true
 		}
 		if !reg.Resolves(name) {
@@ -927,15 +975,20 @@ func selectionResolvesToTmux(names map[string]bool, cfg *config.City) bool {
 
 // hybridLegsResolveToTmux reports whether either effective hybrid leg of cfg
 // runs on tmux: it names "tmux" or the builtin registry does not resolve it.
-// A nil cfg has the default legs.
-func hybridLegsResolveToTmux(cfg *config.City) bool {
+// With remoteOnly (a remote stage) only the remote leg is considered. A nil
+// cfg has the default legs.
+func hybridLegsResolveToTmux(cfg *config.City, remoteOnly bool) bool {
 	var sc config.SessionConfig
 	if cfg != nil {
 		sc = cfg.Session
 	}
 	reg := buildRuntimeRegistry()
 	remote, local := hybridLegs(sc)
-	for _, leg := range []hybridLeg{remote, local} {
+	legs := []hybridLeg{remote, local}
+	if remoteOnly {
+		legs = legs[:1]
+	}
+	for _, leg := range legs {
 		name := strings.TrimSpace(leg.name)
 		if name == "tmux" || !reg.Resolves(name) {
 			return true

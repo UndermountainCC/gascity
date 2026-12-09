@@ -39,6 +39,12 @@ package main
 //   - Hold: the template's default routed-work demand stops counting, so no
 //     seat is spawned for it, and agent.claims_stalled names the template, its
 //     provider and the hold's end for the operator (the core pack mails it).
+//     A hold stops new seats only: the work its standing seats (spawned for
+//     routed work, running, no claim seen) stand for keeps counting, one bead
+//     each, so the reconciler does not retire a live seat for want of
+//     demand, mid-turn and just after it was nudged with new work. A seat
+//     still starting is not standing: its pending create keeps its own
+//     floor, and a probe's bead is admitted until it wakes.
 //     When the hold runs out, one probe seat is admitted: its bead counts,
 //     pass after pass, until a seat created since wakes, and the claim
 //     deadline then measures it. A probe that fails, or that has not woken
@@ -49,7 +55,7 @@ package main
 //
 // It holds no judgment: the thresholds are constants, the comparisons are
 // counts and times, and it never touches a bead; only the controller's spawn
-// count changes. It draws no conclusion about a provider: a pack that
+// count changes, and never below the seats that stand. It draws no conclusion about a provider: a pack that
 // classifies provider errors says so through provider-health.json. Its state is
 // in memory: a controller restart forgets it, and the guard re-learns after
 // claimStallTrip more seats fail. Like the claim-loop guard, it withholds only
@@ -62,6 +68,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -120,6 +127,7 @@ type claimStallSeat struct {
 	created  time.Time // the session bead's creation; zero when unknown
 	awake    time.Time // creation_complete_at; zero until the seat woke
 	trigger  string    // gc.trigger_bead_id; "" for a seat no demand spawned
+	state    string    // the session bead's state at its last notification
 	claimed  bool
 	claimAt  time.Time // the newest claim of its work_started cell counted; a cell naming none newer repeats it
 	settled  bool      // counted: as a failure, or by its claim
@@ -339,6 +347,9 @@ func (g *claimStallGuard) observeSeat(b beads.Bead, closed bool, at time.Time) [
 	}
 	if trigger := strings.TrimSpace(b.Metadata[beadmeta.TriggerBeadIDMetadataKey]); trigger != "" {
 		seat.trigger = trigger
+	}
+	if state := strings.TrimSpace(b.Metadata["state"]); state != "" {
+		seat.state = state
 	}
 	if seat.awake.IsZero() {
 		if woke, err := time.Parse(time.RFC3339, strings.TrimSpace(b.Metadata["creation_complete_at"])); err == nil {
@@ -691,10 +702,12 @@ func (g *claimStallGuard) sweep(now time.Time) {
 
 // withhold records each template's default routed demand, counts the seats
 // that have been awake past the claim deadline without claiming it, and
-// removes the demand of every held template from one pass: all of it while
-// the hold stands, all but one bead (the probe's) from when it runs out until
-// the probe wakes. It never edits its arguments; with nothing held it returns
-// them unchanged.
+// removes the demand of every held template from one pass, except one bead
+// for each of its standing seats (standingLocked) and, from when the hold
+// runs out until the probe is seen awake, one for the probe. A standing seat
+// fills its own count, so it spawns nothing, and the reconciler, which keeps
+// a live pool seat only while demand counts it, does not retire it. It never
+// edits its arguments; with nothing held it returns them unchanged.
 func (g *claimStallGuard) withhold(counts map[string]int, demand map[string]scaleCheckDemand) (map[string]int, map[string]scaleCheckDemand) {
 	if g == nil {
 		return counts, demand
@@ -719,9 +732,14 @@ func (g *claimStallGuard) withhold(counts map[string]int, demand map[string]scal
 		if len(entry.WorkBeadIDs) == 0 {
 			continue // nothing to spawn for: a probe admitted now would be spent on nothing
 		}
-		keep, probe := g.admittedLocked(name, ep, now)
+		standing, probeStands := g.standingLocked(name, ep)
+		admit, probe := g.admittedLocked(name, ep, now)
 		alerts = append(alerts, probe...)
-		if keep >= len(entry.WorkBeadIDs) {
+		if probeStands {
+			admit = 0 // the probe's row is among the standing seats: it is counted once
+		}
+		kept := claimStallKept(entry.WorkBeadIDs, standing, admit)
+		if len(kept) >= len(entry.WorkBeadIDs) {
 			continue
 		}
 		if outDemand == nil {
@@ -731,8 +749,8 @@ func (g *claimStallGuard) withhold(counts map[string]int, demand map[string]scal
 				outCounts[k] = v
 			}
 		}
-		withheld := len(entry.WorkBeadIDs) - keep
-		entry.WorkBeadIDs = append([]string(nil), entry.WorkBeadIDs[:keep]...)
+		withheld := len(entry.WorkBeadIDs) - len(kept)
+		entry.WorkBeadIDs = kept
 		entry.Count = max(entry.Count-withheld, 0)
 		outDemand[name] = entry
 		outCounts[name] = max(outCounts[name]-withheld, 0)
@@ -783,6 +801,69 @@ func (g *claimStallGuard) recordDemandLocked(counts map[string]int, demand map[s
 	}
 }
 
+// standingLocked is template's standing seats, and whether ep's probe is
+// one of them. A seat stands when demand spawned it (it names a trigger), its
+// row is open and running, and no claim of it was seen: a seat that claimed is
+// kept by the work assigned to it, and counting its bead as well would spawn
+// another. Caller holds g.mu.
+func (g *claimStallGuard) standingLocked(template string, ep *claimStallEpisode) ([]*claimStallSeat, bool) {
+	var standing []*claimStallSeat
+	probeStands := false
+	for _, seat := range g.seats {
+		if seat.template != template || !seat.standing() {
+			continue
+		}
+		standing = append(standing, seat)
+		probeStands = probeStands || ep.probes(seat)
+	}
+	return standing, probeStands
+}
+
+// standing reports whether seat is a live seat demand spawned: its row open
+// and running, and no claim of it seen. A row creating or start-pending is
+// not live yet, and one asleep, draining or drained has left: counting its
+// bead would start a seat during the hold.
+func (seat *claimStallSeat) standing() bool {
+	if seat.closed || seat.claimed || seat.trigger == "" {
+		return false
+	}
+	switch session.State(seat.state) {
+	case session.StateActive, session.StateAwake:
+		return true
+	}
+	return false
+}
+
+// claimStallKept is the beads of ids, in their order, a held template's demand
+// keeps: one for each standing seat, its own trigger first when that still
+// waits, and admit more for a probe, never more than ids. It returns a new
+// slice.
+func claimStallKept(ids []string, standing []*claimStallSeat, admit int) []string {
+	n := min(len(standing)+admit, len(ids))
+	if n == 0 {
+		return nil
+	}
+	keep := make(map[string]struct{}, n)
+	for _, seat := range standing {
+		if len(keep) < n && slices.Contains(ids, seat.trigger) {
+			keep[seat.trigger] = struct{}{}
+		}
+	}
+	for _, id := range ids {
+		if len(keep) >= n {
+			break
+		}
+		keep[id] = struct{}{}
+	}
+	kept := make([]string, 0, n)
+	for _, id := range ids {
+		if _, ok := keep[id]; ok {
+			kept = append(kept, id)
+		}
+	}
+	return kept
+}
+
 // sortedDemandTemplates is demand's templates in a stable order, so a pass's
 // probe admissions do not depend on map order.
 func sortedDemandTemplates(demand map[string]scaleCheckDemand) []string {
@@ -816,16 +897,17 @@ func (g *claimStallGuard) overdueLocked(now time.Time) []events.Event {
 	return alerts
 }
 
-// admittedLocked is how many of the held template's beads this pass counts,
-// and the alert a probe that never woke raises. None while the hold stands.
-// When it runs out, one: the probe's bead counts pass after pass until a seat
-// created since is seen awake, because the v2 allocator writes the probe's row
-// in one pass and starts it only in a later one that still wants it. Then
-// none again, while the claim deadline measures the probe: counting its bead
-// on would spawn a second seat once the probe's post-create protection
-// lapses. A probe that has not woken within claimStallProbeGrace failed (its
-// row never started); one that woke and never reported (its work went away)
-// is replaced by a fresh probe. Caller holds g.mu.
+// admittedLocked is how many of the held template's beads this pass counts
+// for a probe, on top of its standing seats', and the alert a probe that never
+// woke raises. None while the hold stands. When it runs out, one: the probe's
+// bead counts pass after pass until a seat created since is seen awake,
+// because the v2 allocator writes the probe's row in one pass and starts it
+// only in a later one that still wants it. Then none, while the claim
+// deadline measures the probe: awake, it is a standing seat, whose bead
+// counts as such, and one admitted as well would spawn a second seat. A probe that has
+// not woken within claimStallProbeGrace failed (its row never started); one
+// that woke and never reported (its work went away) is replaced by a fresh
+// probe. Caller holds g.mu.
 func (g *claimStallGuard) admittedLocked(template string, ep *claimStallEpisode, now time.Time) (int, []events.Event) {
 	if ep.probing {
 		woke := g.probeWokeLocked(template, ep)

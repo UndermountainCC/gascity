@@ -16,6 +16,8 @@ type forwarded interface {
 	runtime.RelaunchProvider
 	runtime.ListingAttestation
 	runtime.SharedListing
+	runtime.LivenessObserverWithError
+	runtime.AttachmentObserverWithError
 }
 
 // Leg is a remote runtime leaf whose sessions are mirrored in herdr: Start
@@ -45,6 +47,8 @@ func Wrap(inner runtime.Provider, m *Mirror) (*Leg, error) {
 		{"RelaunchProvider", implements[runtime.RelaunchProvider](inner)},
 		{"ListingAttestation", implements[runtime.ListingAttestation](inner)},
 		{"SharedListing", implements[runtime.SharedListing](inner)},
+		{"LivenessObserverWithError", implements[runtime.LivenessObserverWithError](inner)},
+		{"AttachmentObserverWithError", implements[runtime.AttachmentObserverWithError](inner)},
 	} {
 		if !need.ok {
 			return nil, fmt.Errorf("herdr mirror: leaf %T does not implement runtime.%s", inner, need.name)
@@ -97,3 +101,15 @@ func (l *Leg) ListRunningComplete() bool { return l.inner.ListRunningComplete() 
 
 // ListRunningShared forwards to the leaf.
 func (l *Leg) ListRunningShared() bool { return l.inner.ListRunningShared() }
+
+// ObserveLivenessWithError forwards to the leaf, so the leaf's distinction
+// between confirmed absence and an observation failure survives the mirror.
+func (l *Leg) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	return l.inner.ObserveLivenessWithError(name, processNames)
+}
+
+// IsAttachedWithError forwards to the leaf, so a failed attachment probe is
+// not read as "no client" behind the mirror.
+func (l *Leg) IsAttachedWithError(name string) (bool, error) {
+	return l.inner.IsAttachedWithError(name)
+}

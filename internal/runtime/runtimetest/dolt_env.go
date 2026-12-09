@@ -26,3 +26,25 @@ func WithheldManagedDoltEnv() map[string]string {
 		"BD_DOLT_SHARED_SERVER":    "false",
 	}
 }
+
+// LocalOnlyDoltEnv returns the Dolt keys of a pod-capable session env whose
+// scope is a Dolt store that only the controller host can reach: bd owns the
+// server (a proxied-server scope, or a direct-local one), so the projection
+// carries no host and no port, and GC_DOLT_LOCAL_ONLY=1 says this is a Dolt
+// store rather than a scope without Dolt. Unlike GC_DOLT_MANAGED_LOCAL, there
+// is no gc-managed in-cluster service to stand in for it, so a runtime adapter
+// that rebuilds the target off the controller host needs an endpoint the
+// operator configured for it.
+//
+// cmd/gc asserts a pod-capable session env of such a scope carries exactly
+// these values; the k8s pod projection is tested against them.
+func LocalOnlyDoltEnv() map[string]string {
+	return map[string]string{
+		"GC_DOLT_HOST":             "",
+		"GC_DOLT_PORT":             "",
+		"GC_DOLT_MANAGED_LOCAL":    "",
+		"GC_DOLT_LOCAL_ONLY":       "1",
+		"BEADS_DOLT_SERVER_PORT":   "",
+		"BEADS_DOLT_SERVER_SOCKET": "",
+	}
+}

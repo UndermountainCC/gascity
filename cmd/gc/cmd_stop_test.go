@@ -1372,6 +1372,72 @@ func TestDefaultStopWallClockTimeoutScalesWithConfiguredStopTargets(t *testing.T
 	}
 }
 
+func TestControllerShutdownBudget(t *testing.T) {
+	pilot := func(shutdownTimeout string) *config.City {
+		return &config.City{
+			Daemon: config.DaemonConfig{ShutdownTimeout: shutdownTimeout},
+			Agents: []config.Agent{{Name: "pilot"}},
+		}
+	}
+	tests := []struct {
+		name  string
+		cfg   *config.City
+		force bool
+		want  time.Duration
+	}{
+		// async-start wait 5s + async-stop wait 5s + order drain 1s +
+		// interrupt 7s + grace 5s + kill wave 30s + margin 15s.
+		{name: "st=5s", cfg: pilot("5s"), want: 68 * time.Second},
+		// 20s + 20s + 1s + 22s + 20s + 30s + 15s.
+		{name: "st=20s", cfg: pilot("20s"), want: 128 * time.Second},
+		// Unset shutdown_timeout defaults to 5s.
+		{name: "st unset", cfg: pilot(""), want: 68 * time.Second},
+		// Zero kills at once: no interrupt, no grace, no drain; the async
+		// waits fall back to 5s each. 5s + 5s + 30s + 15s.
+		{name: "st=0s", cfg: pilot("0s"), want: 55 * time.Second},
+		// Force: the kill wave, one more for late async starts, margin.
+		{name: "st=5s force", cfg: pilot("5s"), force: true, want: 75 * time.Second},
+		{name: "st=20s force", cfg: pilot("20s"), force: true, want: 75 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := controllerShutdownBudget(tt.cfg, tt.force)
+			if got != tt.want {
+				t.Fatalf("controllerShutdownBudget(force=%v) = %s, want %s", tt.force, got, tt.want)
+			}
+			// gc stop's outer default wall-clock cap must not cut the wait
+			// for the controller short.
+			if limit := defaultStopWallClockTimeout(tt.cfg); got > limit {
+				t.Errorf("controllerShutdownBudget = %s exceeds defaultStopWallClockTimeout %s", got, limit)
+			}
+		})
+	}
+}
+
+func TestControllerShutdownBudgetCountsWaves(t *testing.T) {
+	cfg := &config.City{Daemon: config.DaemonConfig{ShutdownTimeout: "5s"}}
+	for i := 0; i < defaultMaxParallelStopsPerWave+1; i++ {
+		cfg.Agents = append(cfg.Agents, config.Agent{Name: fmt.Sprintf("worker-%d", i+1)})
+	}
+	targets := estimatedConfiguredStopTargets(cfg)
+	interruptWaves := time.Duration(ceilDiv(targets, defaultMaxParallelInterrupts))
+	stopWaves := time.Duration(ceilDiv(targets, defaultMaxParallelStopsPerWave))
+	if stopWaves < 2 {
+		t.Fatalf("test setup: %d targets make %d stop waves, want at least 2", targets, stopWaves)
+	}
+	want := 2*5*time.Second + time.Second + interruptWaves*7*time.Second + 5*time.Second +
+		stopWaves*stopPerTargetTimeoutDefault + controllerShutdownBudgetMargin
+	if got := controllerShutdownBudget(cfg, false); got != want {
+		t.Fatalf("controllerShutdownBudget = %s, want %s", got, want)
+	}
+	if got, want := controllerShutdownBudget(cfg, true), 2*stopWaves*stopPerTargetTimeoutDefault+controllerShutdownBudgetMargin; got != want {
+		t.Fatalf("controllerShutdownBudget(force) = %s, want %s", got, want)
+	}
+	if got, limit := controllerShutdownBudget(cfg, false), defaultStopWallClockTimeout(cfg); got > limit {
+		t.Errorf("controllerShutdownBudget = %s exceeds defaultStopWallClockTimeout %s", got, limit)
+	}
+}
+
 func TestStopCityManagedBeadsProviderAfterSuccessfulStopStopsDefaultBD(t *testing.T) {
 	skipSlowCmdGCTest(t, "exercises managed bd provider shutdown; run make test-cmd-gc-process for full coverage")
 	t.Setenv("GC_BEADS", "bd")

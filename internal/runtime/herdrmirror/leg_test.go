@@ -2,6 +2,7 @@ package herdrmirror
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -9,7 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
-// TS-3: the four optional interfaces of the k8s leaf reach the inner leaf
+// TS-3: the six optional interfaces of the k8s leaf reach the inner leaf
 // unchanged, and Relaunch does not touch the mirror (OQ-9).
 func TestLegForwardsTheLeafCapabilities(t *testing.T) {
 	h := newHarness(t)
@@ -29,6 +30,16 @@ func TestLegForwardsTheLeafCapabilities(t *testing.T) {
 	}
 	if got, want := h.leg.ListRunningShared(), inner.(runtime.SharedListing).ListRunningShared(); got != want {
 		t.Errorf("ListRunningShared = %t, want the leaf's %t", got, want)
+	}
+	gotLive, gotErr := h.leg.ObserveLivenessWithError("pod-worker", nil)
+	leafProfile := runtime.NewFakeProfile(runtime.ProfileK8s, runtime.FullFake{Fake: h.leaf})
+	wantLive, wantErr := leafProfile.(runtime.LivenessObserverWithError).ObserveLivenessWithError("pod-worker", nil)
+	if gotLive != wantLive || (gotErr == nil) != (wantErr == nil) {
+		t.Errorf("ObserveLivenessWithError = %+v, %v, want the leaf's %+v, %v", gotLive, gotErr, wantLive, wantErr)
+	}
+	h.leaf.AttachedErrors["pod-worker"] = errBoom
+	if attached, err := h.leg.IsAttachedWithError("pod-worker"); attached || !errors.Is(err, errBoom) {
+		t.Errorf("IsAttachedWithError = %t, %v, want the leaf's probe error %v", attached, err, errBoom)
 	}
 	var methods []string
 	for _, c := range h.leaf.Calls {
@@ -72,6 +83,16 @@ type sleepRelaunchComplete struct{ sleepRelaunch }
 
 func (sleepRelaunchComplete) ListRunningComplete() bool { return true }
 
+type sleepRelaunchCompleteShared struct{ sleepRelaunchComplete }
+
+func (sleepRelaunchCompleteShared) ListRunningShared() bool { return true }
+
+type sleepRelaunchCompleteSharedLive struct{ sleepRelaunchCompleteShared }
+
+func (sleepRelaunchCompleteSharedLive) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	return runtime.Liveness{}, nil
+}
+
 func TestWrapRejectsALeafMissingAForwardedInterface(t *testing.T) {
 	m := New(Config{HerdrSession: testSession, Namespace: "gc"})
 	base := providerOnly{runtime.NewFake()}
@@ -83,6 +104,8 @@ func TestWrapRejectsALeafMissingAForwardedInterface(t *testing.T) {
 		{sleepOnly{base}, "RelaunchProvider"},
 		{sleepRelaunch{sleepOnly{base}}, "ListingAttestation"},
 		{sleepRelaunchComplete{sleepRelaunch{sleepOnly{base}}}, "SharedListing"},
+		{sleepRelaunchCompleteShared{sleepRelaunchComplete{sleepRelaunch{sleepOnly{base}}}}, "LivenessObserverWithError"},
+		{sleepRelaunchCompleteSharedLive{sleepRelaunchCompleteShared{sleepRelaunchComplete{sleepRelaunch{sleepOnly{base}}}}}, "AttachmentObserverWithError"},
 	} {
 		_, err := Wrap(tc.inner, m)
 		if err == nil || !strings.Contains(err.Error(), tc.missing) {

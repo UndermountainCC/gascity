@@ -198,7 +198,14 @@ func TestAgentImageInstallsTheStateWriter(t *testing.T) {
 	index := func(line string) int {
 		return slices.IndexFunc(lines, func(l string) bool { return strings.TrimSpace(l) == line })
 	}
-	root, user := index("USER root"), index("USER gcagent")
+	// The first USER after USER root is where the image drops back to its
+	// non-root user (a name or a numeric uid:gid fallback).
+	root, user := index("USER root"), -1
+	if root >= 0 {
+		if j := slices.IndexFunc(lines[root+1:], func(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "USER ") }); j >= 0 {
+			user = root + 1 + j
+		}
+	}
 	for _, copyLine := range []string{
 		"COPY contrib/k8s/kubectl-herdr-state.sh " + stateWriterImagePath,
 		"COPY contrib/k8s/claude-managed-settings.json " + managedSettingsImagePath,
@@ -209,7 +216,7 @@ func TestAgentImageInstallsTheStateWriter(t *testing.T) {
 			continue
 		}
 		if root < 0 || user < 0 || i < root || i > user {
-			t.Errorf("%q is not between USER root and USER gcagent", copyLine)
+			t.Errorf("%q is not between USER root and the next USER", copyLine)
 		}
 	}
 }

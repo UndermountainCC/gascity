@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -318,5 +322,368 @@ func TestCutoverForwardsListingAttestation(t *testing.T) {
 		if !errors.Is(err, fake.listErr) {
 			t.Errorf("%s ListRunning on a failed pod list = (%q, %v), want the list error", label, names, err)
 		}
+	}
+}
+
+func TestCutoverForwardsErrorBearingLiveness(t *testing.T) {
+	t.Run("transient first tmux exec retries to live", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		raw := newProviderWithOps(fake)
+		addRunningPod(fake, "worker", "worker")
+		var probes int
+		fake.execFunc = func(_ string, cmd []string) (string, error) {
+			if len(cmd) == 4 && cmd[0] == "tmux" && cmd[1] == "has-session" {
+				probes++
+				if probes == 1 {
+					return "", errors.New("transient exec transport failure")
+				}
+			}
+			return "", nil
+		}
+		sp := &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+
+		got, err := runtime.ObserveLivenessWithError(sp, "worker", nil)
+		if err != nil || !got.Running || !got.Alive {
+			t.Fatalf("seam liveness = (%+v, %v), want live after retry", got, err)
+		}
+		if probes != 2 {
+			t.Fatalf("tmux probes = %d, want 2", probes)
+		}
+	})
+
+	t.Run("transient pgrep stays unknown through the seam", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		raw := newProviderWithOps(fake)
+		addRunningPod(fake, "worker", "worker")
+		fake.execFunc = func(_ string, cmd []string) (string, error) {
+			if len(cmd) == 4 && cmd[0] == "tmux" && cmd[1] == "has-session" {
+				return "", nil
+			}
+			if len(cmd) == 3 && cmd[0] == "pgrep" {
+				return "", errors.New("transient pgrep transport failure")
+			}
+			return "", nil
+		}
+		sp := &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+
+		got, err := runtime.ObserveLivenessWithError(sp, "worker", []string{"codex"})
+		if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+			t.Fatalf("seam liveness error = %v, want ErrRuntimeUnavailable", err)
+		}
+		if got.Alive {
+			t.Fatalf("seam liveness = %+v, want the failed process probe preserved", got)
+		}
+		for _, call := range fake.calls {
+			if call.method == "deletePod" {
+				t.Fatal("liveness observation deleted the pod after a transient pgrep failure")
+			}
+		}
+	})
+}
+
+// blockingExecOps is a fakeK8sOps whose in-pod execs block, the way a pod
+// exec through an unreachable API server does, until their context ends: only
+// a bound the provider puts on the exec can end the wait. Pod listing and
+// deletion stay the fake's own and answer at once.
+type blockingExecOps struct {
+	*fakeK8sOps
+	execs atomic.Int32
+}
+
+func (o *blockingExecOps) execInPod(ctx context.Context, _, _ string, _ []string, _ io.Reader) (string, error) {
+	o.execs.Add(1)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// blockedSeamBacked returns the production seam-backed provider over a
+// running pod "worker" whose every exec blocks until its context ends.
+func blockedSeamBacked() (*seamBackedProvider, *blockingExecOps) {
+	ops := &blockingExecOps{fakeK8sOps: newFakeK8sOps()}
+	raw := newProviderWithOps(ops)
+	addRunningPod(ops.fakeK8sOps, "worker", "worker")
+	return &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}, ops
+}
+
+// countCalls counts the fake's recorded calls of method.
+func countCalls(fake *fakeK8sOps, method string) int {
+	n := 0
+	for _, call := range fake.calls {
+		if call.method == method {
+			n++
+		}
+	}
+	return n
+}
+
+// Kills: the seam adapter's attach() IsRunning probes put unbounded execs in
+// front of the raw Interrupt's 5s bound (rev 10: op=interrupt timed out at
+// 22s). The seam-backed Interrupt is the raw one: one bounded send-keys.
+func TestCutoverInterruptReturnsWithinInterruptTimeoutWhenExecBlocks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sp, ops := blockedSeamBacked()
+		started := time.Now()
+		err := sp.Interrupt("worker")
+		elapsed := time.Since(started)
+		synctest.Wait()
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Interrupt with a blocked exec = %v, want it to wrap context.DeadlineExceeded", err)
+		}
+		if elapsed != interruptTimeout {
+			t.Errorf("Interrupt returned after %s, want %s", elapsed, interruptTimeout)
+		}
+		if got := ops.execs.Load(); got != 1 {
+			t.Errorf("Interrupt made %d execs, want 1 (the send-keys)", got)
+		}
+		if got := countCalls(ops.fakeK8sOps, "listPods"); got != 1 {
+			t.Errorf("Interrupt listed pods %d times, want 1", got)
+		}
+	})
+}
+
+// Kills: the seam Stop's Open/Open IsRunning probes, two execs before the pod
+// delete (rev 10: op=stop timed out at 30s; the pod went only when the
+// abandoned stop goroutine got there). Stop is one list and the deletes.
+func TestCutoverStopDeletesThePodWithoutAnyExec(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sp, ops := blockedSeamBacked()
+		started := time.Now()
+		err := sp.Stop("worker")
+		elapsed := time.Since(started)
+
+		if err != nil {
+			t.Fatalf("Stop = %v, want nil", err)
+		}
+		if elapsed != 0 {
+			t.Errorf("Stop returned after %s, want at once (no exec in its path)", elapsed)
+		}
+		if got := ops.execs.Load(); got != 0 {
+			t.Errorf("Stop made %d execs, want 0", got)
+		}
+		if got := countCalls(ops.fakeK8sOps, "listPods"); got != 1 {
+			t.Errorf("Stop listed pods %d times, want 1", got)
+		}
+		if got := deletedPods(ops.fakeK8sOps); len(got) != 1 || got[0] != "worker" {
+			t.Errorf("Stop deleted pods %q, want [worker]", got)
+		}
+	})
+}
+
+// Kills: unbounded attachment and activity reads on the seam-backed leg
+// (rev 10: ObserveRuntimeForInfo took ~28s against its 10s bound, and the
+// start op ended commit_unavailable). Each read now gives up at
+// livenessObservationTimeout and says it could not tell.
+func TestCutoverObservationReadsReturnWithinLivenessTimeoutWhenExecBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		read  func(*seamBackedProvider) error
+		execs int32
+	}{
+		{name: "IsAttachedWithError", execs: 1, read: func(sp *seamBackedProvider) error {
+			attached, err := runtime.IsAttachedWithError(sp, "worker")
+			if attached {
+				t.Error("IsAttachedWithError with a blocked exec reported attached")
+			}
+			if err != nil && !runtime.AttachProbeHolds(attached, err) {
+				t.Errorf("IsAttachedWithError error %v does not hold a destructive action", err)
+			}
+			return err
+		}},
+		{name: "GetLastActivity", execs: 1, read: func(sp *seamBackedProvider) error {
+			at, err := sp.GetLastActivity("worker")
+			if !at.IsZero() {
+				t.Errorf("GetLastActivity with a blocked exec = %v, want zero", at)
+			}
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sp, ops := blockedSeamBacked()
+				started := time.Now()
+				err := tc.read(sp)
+				elapsed := time.Since(started)
+
+				if !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("error = %v, want ErrRuntimeUnavailable wrapping context.DeadlineExceeded", err)
+				}
+				if elapsed != livenessObservationTimeout {
+					t.Errorf("returned after %s, want %s", elapsed, livenessObservationTimeout)
+				}
+				if got := ops.execs.Load(); got != tc.execs {
+					t.Errorf("made %d execs, want %d", got, tc.execs)
+				}
+			})
+		})
+	}
+}
+
+// The boolean probes cannot say "could not tell", so a blocked exec reads as
+// false, but never later than livenessObservationTimeout.
+func TestBooleanProbesReturnWithinLivenessTimeoutWhenExecBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe func(*seamBackedProvider) bool
+	}{
+		{name: "seam-backed IsRunning", probe: func(sp *seamBackedProvider) bool { return sp.IsRunning("worker") }},
+		{name: "seam-backed IsAttached", probe: func(sp *seamBackedProvider) bool { return sp.IsAttached("worker") }},
+		{name: "raw ProcessAlive", probe: func(sp *seamBackedProvider) bool {
+			return sp.raw.ProcessAlive("worker", []string{"claude"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sp, _ := blockedSeamBacked()
+				started := time.Now()
+				got := tc.probe(sp)
+				elapsed := time.Since(started)
+
+				if got {
+					t.Error("probe with a blocked exec = true, want false")
+				}
+				if elapsed != livenessObservationTimeout {
+					t.Errorf("probe returned after %s, want %s", elapsed, livenessObservationTimeout)
+				}
+			})
+		})
+	}
+}
+
+// Kills: a regression to the seam path's extra probes. Through the
+// seam-backed provider each call is one pod list plus at most one exec.
+func TestCutoverCallsGoStraightToTheRawProvider(t *testing.T) {
+	attachedCmd := []string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"}
+	activityCmd := []string{"tmux", "list-windows", "-t", tmuxSession, "-F", "#{window_activity}"}
+	for _, tc := range []struct {
+		name         string
+		call         func(*seamBackedProvider)
+		lists, execs int
+	}{
+		{name: "IsRunning", lists: 1, execs: 1, call: func(sp *seamBackedProvider) { sp.IsRunning("worker") }},
+		{name: "IsAttached", lists: 1, execs: 1, call: func(sp *seamBackedProvider) { sp.IsAttached("worker") }},
+		{name: "IsAttachedWithError", lists: 1, execs: 1, call: func(sp *seamBackedProvider) {
+			_, _ = sp.IsAttachedWithError("worker")
+		}},
+		{name: "GetLastActivity", lists: 1, execs: 1, call: func(sp *seamBackedProvider) {
+			_, _ = sp.GetLastActivity("worker")
+		}},
+		{name: "Interrupt", lists: 1, execs: 1, call: func(sp *seamBackedProvider) { _ = sp.Interrupt("worker") }},
+		{name: "Stop", lists: 1, execs: 0, call: func(sp *seamBackedProvider) { _ = sp.Stop("worker") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeK8sOps()
+			raw := newProviderWithOps(fake)
+			addRunningPod(fake, "worker", "worker")
+			hasSessionAlive(fake, "worker")
+			fake.setExecResult("worker", attachedCmd, "1\n", nil)
+			fake.setExecResult("worker", activityCmd, "1709300000\n", nil)
+			sp := &seamBackedProvider{Provider: runtime.NewProviderFromSeams(raw.Seams()), raw: raw}
+
+			tc.call(sp)
+
+			if got := countCalls(fake, "listPods"); got != tc.lists {
+				t.Errorf("pod lists = %d, want %d", got, tc.lists)
+			}
+			if got := countCalls(fake, "execInPod"); got != tc.execs {
+				t.Errorf("execs = %d, want %d", got, tc.execs)
+			}
+		})
+	}
+}
+
+// IsAttachedWithError follows the runtime contract: attached or not, the
+// session is gone (ErrSessionNotFound), or the probe could not answer
+// (ErrRuntimeUnavailable). IsAttached is its boolean fold.
+func TestIsAttachedWithErrorClassifiesAnswers(t *testing.T) {
+	attachedCmd := []string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_attached}"}
+	for _, tc := range []struct {
+		name      string
+		noPod     bool
+		listErr   error
+		out       string
+		execErr   error
+		attached  bool
+		is        error
+		wantBool  bool
+		wantNoErr bool
+	}{
+		{name: "one client", out: "1\n", attached: true, wantBool: true, wantNoErr: true},
+		{name: "two clients", out: "2\n", attached: true, wantBool: true, wantNoErr: true},
+		{name: "no client", out: "0\n", wantNoErr: true},
+		{name: "no running pod", noPod: true, is: runtime.ErrSessionNotFound},
+		{name: "tmux has no session", execErr: execerr.CodeExitError{Err: errors.New("can't find session: main"), Code: 1}, is: runtime.ErrSessionNotFound},
+		{name: "empty answer", out: "\n", is: runtime.ErrSessionNotFound},
+		{name: "pod list fails", listErr: errors.New("apiserver unavailable"), is: runtime.ErrRuntimeUnavailable},
+		{name: "exec transport fails", execErr: errors.New("stream error: connection reset"), is: runtime.ErrRuntimeUnavailable},
+		{name: "unparseable answer", out: "yes\n", is: runtime.ErrRuntimeUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeK8sOps()
+			p := newProviderWithOps(fake)
+			if !tc.noPod {
+				addRunningPod(fake, "worker", "worker")
+			}
+			fake.listErr = tc.listErr
+			fake.setExecResult("worker", attachedCmd, tc.out, tc.execErr)
+
+			attached, err := p.IsAttachedWithError("worker")
+			if attached != tc.attached {
+				t.Errorf("attached = %v, want %v", attached, tc.attached)
+			}
+			if tc.wantNoErr && err != nil {
+				t.Errorf("err = %v, want nil", err)
+			}
+			if tc.is != nil && !errors.Is(err, tc.is) {
+				t.Errorf("err = %v, want it to wrap %v", err, tc.is)
+			}
+			if got := p.IsAttached("worker"); got != tc.wantBool {
+				t.Errorf("IsAttached = %v, want %v", got, tc.wantBool)
+			}
+		})
+	}
+}
+
+// GetLastActivity answers zero for an unknown clock (no pod, no tmux session,
+// an unparseable answer), as before, but reports a transport failure as
+// ErrRuntimeUnavailable instead of passing a zero time off as an answer.
+func TestGetLastActivityReportsTransportFailure(t *testing.T) {
+	activityCmd := []string{"tmux", "list-windows", "-t", tmuxSession, "-F", "#{window_activity}"}
+	for _, tc := range []struct {
+		name    string
+		noPod   bool
+		listErr error
+		out     string
+		execErr error
+		want    time.Time
+		is      error
+	}{
+		{name: "newest window", out: "1709200000\n1709300000\n", want: time.Unix(1709300000, 0)},
+		{name: "no running pod", noPod: true},
+		{name: "tmux has no session", execErr: execerr.CodeExitError{Err: errors.New("can't find session: main"), Code: 1}},
+		{name: "unparseable answer", out: "soon\n"},
+		{name: "pod list fails", listErr: errors.New("apiserver unavailable"), is: runtime.ErrRuntimeUnavailable},
+		{name: "exec transport fails", execErr: errors.New("stream error: connection reset"), is: runtime.ErrRuntimeUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeK8sOps()
+			p := newProviderWithOps(fake)
+			if !tc.noPod {
+				addRunningPod(fake, "worker", "worker")
+			}
+			fake.listErr = tc.listErr
+			fake.setExecResult("worker", activityCmd, tc.out, tc.execErr)
+
+			got, err := p.GetLastActivity("worker")
+			if tc.is == nil && err != nil {
+				t.Fatalf("GetLastActivity = (%v, %v), want no error", got, err)
+			}
+			if tc.is != nil && !errors.Is(err, tc.is) {
+				t.Fatalf("GetLastActivity error = %v, want it to wrap %v", err, tc.is)
+			}
+			if !got.Equal(tc.want) {
+				t.Errorf("GetLastActivity = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

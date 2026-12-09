@@ -128,16 +128,19 @@ func TestRunStage1MaterializesIntoRigScope(t *testing.T) {
 // TestRunStage1SkipsIneligibleRuntimes confirms k8s and acp
 // agents get no materialization even if their provider has a vendor
 // sink — the spec forbids populating skills for agents whose
-// runtime cannot reach the scope root.
+// runtime cannot reach the scope root. A hybrid city is judged by its
+// local leg (cityMaterializationRuntime), so only one whose local leg
+// cannot reach the scope root is skipped here.
 func TestRunStage1SkipsIneligibleRuntimes(t *testing.T) {
 	cases := []struct {
 		name         string
 		citySession  string
 		agentSession string
+		hybrid       config.HybridSessionConfig
 	}{
-		{"k8s city session", "k8s", ""},
-		{"tmux city + acp agent", "tmux", "acp"},
-		{"hybrid city session", "hybrid", ""},
+		{"k8s city session", "k8s", "", config.HybridSessionConfig{}},
+		{"tmux city + acp agent", "tmux", "acp", config.HybridSessionConfig{}},
+		{"hybrid city session with a k8s local leg", "hybrid", "", config.HybridSessionConfig{Local: "k8s", Remote: "tmux"}},
 		// Note: subprocess is STAGE-1 eligible (host scope root is
 		// reachable) even though it's not stage-2 eligible (no
 		// PreStart execution). See TestRunStage1SubprocessEligible.
@@ -152,7 +155,7 @@ func TestRunStage1SkipsIneligibleRuntimes(t *testing.T) {
 
 			cfg := &config.City{
 				PackSkillsDir: filepath.Join(cityPath, "skills"),
-				Session:       config.SessionConfig{Provider: c.citySession},
+				Session:       config.SessionConfig{Provider: c.citySession, Hybrid: c.hybrid},
 				Agents: []config.Agent{
 					{Name: "x", Scope: "city", Provider: "claude", Session: c.agentSession},
 				},

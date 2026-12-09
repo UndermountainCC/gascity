@@ -1395,6 +1395,15 @@ func openCityEventsProviderWithConfig(providerConfig func() config.EventsConfig,
 	return p, 0
 }
 
+// k8sPodSecurityFromConfig returns the pod identity settings for generated pods.
+func k8sPodSecurityFromConfig(cfg config.K8sConfig) sessionk8s.PodSecurityConfig {
+	return sessionk8s.PodSecurityConfig{
+		RunAsUser:  cfg.RunAsUser,
+		RunAsGroup: cfg.RunAsGroup,
+		FSGroup:    cfg.FSGroup,
+	}
+}
+
 // hybridMirrorActive reports whether a hybrid with these effective leg names
 // mirrors its remote sessions in herdr: only a herdr local leg can show them,
 // and only a k8s remote leg has the pods kubectl-herdr attaches to.
@@ -1438,11 +1447,33 @@ func newHybridProvider(reg *registry.Registry, sc config.SessionConfig, cityName
 			remote = leg
 		}
 	}
-	pattern := sc.RemoteMatch
-	if v := os.Getenv("GC_HYBRID_REMOTE_MATCH"); v != "" {
-		pattern = v
-	}
+	pattern := hybridRemotePattern(sc)
 	return sessionhybrid.New(local, remote, func(name string) bool {
-		return pattern != "" && strings.Contains(name, pattern)
+		return hybridRoutesRemote(pattern, name)
 	}), nil
+}
+
+func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Provider, error) {
+	secretEnv, secretMounts := k8sSecretProjectionFromConfig(cfg)
+	return newSeamBackedK8sProvider(k8sPodSecurityFromConfig(cfg), secretEnv, secretMounts, cityName)
+}
+
+// newSeamBackedK8sProvider keeps provider construction behind the same narrow
+// seam for builtin and hybrid routing, and lets wiring tests verify the exact
+// pod identity, projections and city name passed to the K8s provider without
+// creating a cluster client.
+var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
+	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, sessionk8s.WithCityName(cityName))
+}
+
+func k8sSecretProjectionFromConfig(cfg config.K8sConfig) ([]runtime.K8sSecretEnv, []runtime.K8sSecretMount) {
+	secretEnv := make([]runtime.K8sSecretEnv, 0, len(cfg.SecretEnv))
+	for _, item := range cfg.SecretEnv {
+		secretEnv = append(secretEnv, runtime.K8sSecretEnv{Name: item.Name, Secret: item.Secret, Key: item.Key})
+	}
+	secretMounts := make([]runtime.K8sSecretMount, 0, len(cfg.SecretMounts))
+	for _, item := range cfg.SecretMounts {
+		secretMounts = append(secretMounts, runtime.K8sSecretMount{Secret: item.Secret, MountPath: item.MountPath})
+	}
+	return secretEnv, secretMounts
 }
