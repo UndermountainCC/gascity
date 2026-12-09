@@ -206,7 +206,9 @@ func TestReconcileSessionBeads_ActivityUnavailableDoesNotStartIdleDrain(t *testi
 	}
 	startsBefore := env.sp.CountCalls("Start", "worker")
 	stopsBefore := env.sp.CountCalls("Stop", "worker")
-	sp := &sequencedRuntimeObservationProvider{Fake: env.sp, activityUnavailableAt: map[int]bool{4: true}}
+	// Activity reads: the session record's overlay (1), the attachment
+	// observation (2), then the awake input's attachment read (3), which fails.
+	sp := &sequencedRuntimeObservationProvider{Fake: env.sp, activityUnavailableAt: map[int]bool{3: true}}
 
 	if woken := reconcileWithSequencedRuntimeObservation(env, []beads.Bead{before}, sp, map[string]int{"worker": 1}); woken != 0 {
 		t.Fatalf("woken = %d, want 0 while idle activity is unavailable", woken)
@@ -218,8 +220,8 @@ func TestReconcileSessionBeads_ActivityUnavailableDoesNotStartIdleDrain(t *testi
 	if got, ok := env.dt.idleProbe(session.ID); !ok || !got.ready || !got.success {
 		t.Fatalf("ready idle probe consumed during uncertainty: probe=%+v ok=%v", got, ok)
 	}
-	if _, activityCalls := sp.counts(); activityCalls != 4 {
-		t.Fatalf("activity observations = %d, want three healthy reads then lifecycle failure", activityCalls)
+	if _, activityCalls := sp.counts(); activityCalls != 3 {
+		t.Fatalf("activity observations = %d, want two healthy reads then lifecycle failure", activityCalls)
 	}
 	if !strings.Contains(env.stderr.String(), "runtime observation failure") {
 		t.Fatalf("stderr = %q, want activity-observation deferral", env.stderr.String())
@@ -266,7 +268,9 @@ func TestReconcileSessionBeads_ConfigDriftActivityUnavailableDoesNotRestartNamed
 	}
 	startsBefore := env.sp.CountCalls("Start", sessionName)
 	stopsBefore := env.sp.CountCalls("Stop", sessionName)
-	sp := &sequencedRuntimeObservationProvider{Fake: env.sp, activityUnavailableAt: map[int]bool{4: true}}
+	// Activity reads: the session record's overlay (1), the attachment
+	// observation (2), then the config-drift active-use read (3), which fails.
+	sp := &sequencedRuntimeObservationProvider{Fake: env.sp, activityUnavailableAt: map[int]bool{3: true}}
 
 	if woken := reconcileWithSequencedRuntimeObservation(env, []beads.Bead{before}, sp, map[string]int{"worker": 1}); woken != 0 {
 		t.Fatalf("woken = %d, want 0 while config-drift activity is unavailable", woken)
@@ -278,7 +282,7 @@ func TestReconcileSessionBeads_ConfigDriftActivityUnavailableDoesNotRestartNamed
 	if ds := env.dt.get(session.ID); ds != nil {
 		t.Fatalf("config-drift uncertainty started a drain: %+v", ds)
 	}
-	if _, activityCalls := sp.counts(); activityCalls != 4 {
+	if _, activityCalls := sp.counts(); activityCalls != 3 {
 		t.Fatalf("activity observations = %d, want primary and attachment reads before config-drift failure", activityCalls)
 	}
 	if !strings.Contains(env.stderr.String(), "config-drift") {
@@ -313,7 +317,9 @@ func TestReconcileSessionBeads_ConfigDriftDrainAckRuntimeUnavailablePreservesDra
 	}
 	startsBefore := env.sp.CountCalls("Start", "worker")
 	stopsBefore := env.sp.CountCalls("Stop", "worker")
-	sp := &sequencedRuntimeObservationProvider{Fake: env.sp, activityUnavailableAt: map[int]bool{3: true}}
+	// Activity reads: the session record's overlay (1), then the config-drift
+	// attachment observation (2), which fails.
+	sp := &sequencedRuntimeObservationProvider{Fake: env.sp, activityUnavailableAt: map[int]bool{2: true}}
 
 	reconcileSessionBeadsAtPath(
 		context.Background(), env.city, []beads.Bead{beadBefore}, env.desiredState,

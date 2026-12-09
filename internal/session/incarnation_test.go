@@ -738,7 +738,8 @@ func TestOperatorStartConvergesOnAStartThatWonTheLease(t *testing.T) {
 			store := openLeaseStore(t, t.TempDir())
 			b := mintRow(t, store)
 			sp := &mintSeeingProvider{Fake: runtime.NewFake(), store: store, id: b.ID}
-			gate := &isRunningHook{Provider: sp, at: 2}
+			// The operator's first IsRunning is its read before it takes the lease.
+			gate := &isRunningHook{Provider: sp, at: 1}
 			mgr := newTestManager(t, store, gate)
 			city, _ := mgr.CityDir()
 			gate.once = func() {
@@ -1675,7 +1676,8 @@ func TestStartFoundLiveUnderTheLeaseConvergesAsMainDid(t *testing.T) {
 	b := mintRow(t, store, "held_until", time.Now().Add(testIndefiniteHold).UTC().Format(time.RFC3339),
 		"sleep_intent", string(SleepReasonUserHold), "suspended_at", "2026-10-09T11:00:00Z")
 	fake := runtime.NewFake()
-	gate := &isRunningHook{Provider: fake, at: 2}
+	// The operator's first IsRunning is its read before it takes the lease.
+	gate := &isRunningHook{Provider: fake, at: 1}
 	gate.once = func() {
 		if err := fake.Start(context.Background(), "s-mint", runtime.Config{Env: map[string]string{runtime.RuntimeEpochEnv: "3", runtime.InstanceTokenEnv: "tok-3"}}); err != nil {
 			t.Error(err)

@@ -99,39 +99,39 @@ func checkInterruptNow(t *testing.T, fam turnInterruptFamily, mgr *Manager, sp *
 func TestKeystrokeTurnInterruptKeepsProviderSequences(t *testing.T) {
 	golden := map[string]struct{ stop, now string }{
 		"claude": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForIdle Pending ClearInput StopBackgroundWork",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle Pending ClearInput IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt WaitForIdle Pending ClearInput StopBackgroundWork",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle Pending ClearInput IsRunning Pending NudgeNow(msg)",
 		},
 		"codex": {
-			stop: "IsRunning IsRunning IsRunning SendKeys(Escape) WaitForIdle WaitForInterruptBoundary Pending StopBackgroundWork",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) WaitForIdle WaitForInterruptBoundary IsRunning IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
+			stop: "IsRunning IsRunning SendKeys(Escape) WaitForIdle WaitForInterruptBoundary Pending StopBackgroundWork",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) WaitForIdle WaitForInterruptBoundary IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
 		},
 		"wrapped-codex": {
-			stop: "IsRunning IsRunning IsRunning SendKeys(Escape) WaitForInterruptBoundary Pending StopBackgroundWork",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) WaitForInterruptBoundary IsRunning IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
+			stop: "IsRunning IsRunning SendKeys(Escape) WaitForInterruptBoundary Pending StopBackgroundWork",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) WaitForInterruptBoundary IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
 		},
 		"kimi": {
-			stop: "IsRunning IsRunning IsRunning SendKeys(Escape) WaitForIdle",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) WaitForIdle IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning SendKeys(Escape) WaitForIdle",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) WaitForIdle IsRunning Pending NudgeNow(msg)",
 		},
 		"gemini": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForIdle",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle Pending ResetInterruptedTurn SendKeys(C-u) IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt WaitForIdle",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle Pending ResetInterruptedTurn SendKeys(C-u) IsRunning Pending NudgeNow(msg)",
 		},
 		"wrapped-gemini": {
-			stop: "IsRunning IsRunning IsRunning SendKeys(Escape)",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) Pending ResetInterruptedTurn SendKeys(C-u) IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning SendKeys(Escape)",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning SendKeys(Escape) Pending ResetInterruptedTurn SendKeys(C-u) IsRunning Pending NudgeNow(msg)",
 		},
 		"pi": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning Stop IsRunning IsRunning IsRunning FindRuntimesBySessionID Start IsRunning NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt",
+			now:  "IsRunning IsRunning Pending IsRunning Stop IsRunning IsRunning FindRuntimesBySessionID Start IsRunning NudgeNow(msg)",
 		},
 		"opencode": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt IsRunning Pending NudgeNow(msg)",
 		},
 		"antigravity": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
+			stop: "IsRunning IsRunning Interrupt",
 		},
 	}
 	// The empty mode is what a runtime without the capability reports.
@@ -249,41 +249,41 @@ func TestKeystrokeTurnInterruptBehindCompositesKeepsProviderSequences(t *testing
 func TestProtocolTurnInterruptUsesInterruptForEveryFamily(t *testing.T) {
 	golden := map[string]struct{ stop, now string }{
 		"claude": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForIdle Pending StopBackgroundWork",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt WaitForIdle Pending StopBackgroundWork",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle IsRunning Pending NudgeNow(msg)",
 		},
 		"codex": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForIdle WaitForInterruptBoundary Pending StopBackgroundWork",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle WaitForInterruptBoundary IsRunning IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
+			stop: "IsRunning IsRunning Interrupt WaitForIdle WaitForInterruptBoundary Pending StopBackgroundWork",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle WaitForInterruptBoundary IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
 		},
 		"wrapped-codex": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForInterruptBoundary Pending StopBackgroundWork",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForInterruptBoundary IsRunning IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
+			stop: "IsRunning IsRunning Interrupt WaitForInterruptBoundary Pending StopBackgroundWork",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForInterruptBoundary IsRunning DismissKnownDialogs Pending NudgeNow(msg) DismissKnownDialogs",
 		},
 		"kimi": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForIdle",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt WaitForIdle",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle IsRunning Pending NudgeNow(msg)",
 		},
 		"gemini": {
-			stop: "IsRunning IsRunning IsRunning Interrupt WaitForIdle",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle Pending ResetInterruptedTurn IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt WaitForIdle",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt WaitForIdle Pending ResetInterruptedTurn IsRunning Pending NudgeNow(msg)",
 		},
 		"wrapped-gemini": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt Pending ResetInterruptedTurn IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt Pending ResetInterruptedTurn IsRunning Pending NudgeNow(msg)",
 		},
 		"pi": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
+			stop: "IsRunning IsRunning Interrupt",
 			// A protocol runtime cancels pi's turn itself: no hard restart,
 			// whose Stop may leave a protocol-hosted runtime running.
-			now: "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt IsRunning IsRunning Pending NudgeNow(msg)",
+			now: "IsRunning IsRunning Pending IsRunning IsRunning Interrupt IsRunning Pending NudgeNow(msg)",
 		},
 		"opencode": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
-			now:  "IsRunning IsRunning IsRunning Pending IsRunning IsRunning Interrupt IsRunning IsRunning Pending NudgeNow(msg)",
+			stop: "IsRunning IsRunning Interrupt",
+			now:  "IsRunning IsRunning Pending IsRunning IsRunning Interrupt IsRunning Pending NudgeNow(msg)",
 		},
 		"antigravity": {
-			stop: "IsRunning IsRunning IsRunning Interrupt",
+			stop: "IsRunning IsRunning Interrupt",
 		},
 	}
 	for _, fam := range turnInterruptFamilies {
