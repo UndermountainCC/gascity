@@ -50,6 +50,7 @@ go_test(
         "hostenv_credentials_test.go",
         "hostenv_test.go",
         "informer_test.go",
+        "meta_bound_test.go",
         "name_test.go",
         "pod_bootstrap_test.go",
         "pod_prompt_test.go",
