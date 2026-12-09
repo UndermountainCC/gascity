@@ -49,19 +49,22 @@
 #       revalidate-then-force sequence, the interrupted-bootstrap reset)
 #       holds it exclusive, so a destructive step never lands on another
 #       initializer's in-flight migration (default:
-#       gc-beads-bd-init-locks-<uid> under $TMPDIR or /tmp, one directory
-#       per OS user, because a lock directory or file another user or a
-#       sudo run created is not writable by this one; initializers running
-#       as different OS users share a lock only when this names one
-#       directory they can all write to). Where flock is installed, an init
+#       /tmp/gc-beads-bd-init-locks-<uid>, one directory per OS user,
+#       because a lock directory or file another user or a sudo run created
+#       is not writable by this one). Where flock is installed, an init
 #       that takes the lock must be able to create its lock file here, and
 #       fails naming the file when it cannot. An init that only adopts an
 #       existing database that does not look like an interrupted bootstrap
-#       never takes it. Not under GC_CITY_PATH on purpose: two
-#       cities/worktrees that share one managed Dolt server can target the
-#       same dolt_database from different city paths, so the lock must
-#       resolve to the same file for both regardless of which city each
-#       process was invoked from.
+#       never takes it. Neither GC_CITY_PATH nor $TMPDIR is consulted, on
+#       purpose: two cities/worktrees that share one managed Dolt server can
+#       target the same dolt_database from different city paths or with
+#       different TMPDIRs, so the lock must resolve to the same file for
+#       both regardless of which city or environment each process was
+#       invoked from. Residual limits: initializers running as different OS
+#       users share a lock only when this names one directory they can all
+#       write to; and initializers whose /tmp is a private mount namespace
+#       (systemd PrivateTmp, a container) share no path at all, which only
+#       a server-side lock could fix.
 #   GC_DOLT_INIT_LOCK_TIMEOUT_MS — wait budget for that lock before op_init
 #       gives up on a concurrent initializer and fails closed instead of
 #       proceeding unprotected, in milliseconds (default: 60000).
@@ -93,11 +96,12 @@ DOLT_LOGLEVEL="${GC_DOLT_LOGLEVEL:-warning}"
 LSOF_TIMEOUT_SECONDS="${GC_LSOF_TIMEOUT_SECONDS:-2}"
 CONCURRENT_START_READY_TIMEOUT_MS="${GC_DOLT_CONCURRENT_START_READY_TIMEOUT_MS:-}"
 LOCK_RELEASE_TIMEOUT_MS="${GC_DOLT_LOCK_RELEASE_TIMEOUT_MS:-60000}"
-# Deliberately NOT derived from GC_CITY_PATH — see op_init's use of this for
-# why (two cities/worktrees sharing one managed Dolt server must resolve to
-# the same lock file despite having different city paths). The per-user
-# default is resolved by acquire_init_lock, so invocations that never take
-# the lock never run id(1).
+# Deliberately NOT derived from GC_CITY_PATH or TMPDIR — see op_init's use of
+# this for why (two cities/worktrees sharing one managed Dolt server must
+# resolve to the same lock file despite having different city paths or
+# TMPDIRs). The per-user default (/tmp/gc-beads-bd-init-locks-<uid>) is
+# resolved by acquire_init_lock, so invocations that never take the lock
+# never run id(1).
 INIT_LOCK_DIR="${GC_DOLT_INIT_LOCK_DIR:-}"
 INIT_LOCK_TIMEOUT_MS="${GC_DOLT_INIT_LOCK_TIMEOUT_MS:-60000}"
 BEADS_BACKEND="${GC_BEADS_BACKEND:-${BEADS_BACKEND:-dolt}}"
@@ -1194,7 +1198,7 @@ acquire_init_lock() {
         exclusive) mode_flag=-x ;;
         *) die "acquire_init_lock: unknown lock mode '$mode'" ;;
     esac
-    [ -n "$INIT_LOCK_DIR" ] || INIT_LOCK_DIR="${TMPDIR:-/tmp}/gc-beads-bd-init-locks-$(id -u)"
+    [ -n "$INIT_LOCK_DIR" ] || INIT_LOCK_DIR="/tmp/gc-beads-bd-init-locks-$(id -u)"
     local init_lock_file="$INIT_LOCK_DIR/$db.lock"
     case "$INIT_LOCK_TIMEOUT_MS" in
         ''|*[!0-9]*) INIT_LOCK_TIMEOUT_MS=60000 ;;
@@ -3070,7 +3074,12 @@ clean_stale_sockets() {
     done
 }
 
-# ensure_beads_role ensures beads.role is set in global git config.
+# ensure_beads_role ensures beads.role is set, reading the effective git config
+# (includes and conditional includes honored, as bd sees it) from the optional
+# directory argument. It writes the default to global git config only when git
+# reports the key missing (exit status 1). A blank value or any other read
+# failure is reported on stderr and left alone: the helper returns 0 and writes
+# nothing, as it always did when the key existed.
 # bd exits non-zero with "beads.role not configured" (gastownhall/beads#2950)
 # when this key is absent. That non-zero exit causes the `run_bd_pinned … ||
 # true` calls in op_init to fail silently, leaving issue_prefix and
@@ -3078,9 +3087,25 @@ clean_stale_sockets() {
 # bd-create call fail with "database not initialized". Defaulting to
 # "maintainer" matches the role that gc-managed agents use to create beads.
 ensure_beads_role() {
-    if git config --global beads.role >/dev/null 2>&1; then
-        return 0
-    fi
+    local role_dir="${1:-}" role="" rc=0 detail=""
+    [ -d "$role_dir" ] || role_dir=.
+    role=$(cd "$role_dir" 2>/dev/null || exit 128; git config --includes --get beads.role 2>/dev/null) || rc=$?
+    case "$rc" in
+        0)
+            if [ -n "$(printf '%s' "$role" | tr -d '[:space:]')" ]; then
+                return 0
+            fi
+            detail=$(cd "$role_dir" 2>/dev/null && git config --includes --show-origin --get beads.role 2>/dev/null | cut -f1) || true
+            echo "gc-beads-bd: warning: beads.role is blank in git config (${detail:-unknown location}); beads.role left unchanged" >&2
+            return 0
+            ;;
+        1) ;;
+        *)
+            detail=$(cd "$role_dir" 2>&1 && git config --includes --get beads.role 2>&1 | head -n 1) || true
+            echo "gc-beads-bd: warning: cannot read beads.role from git config (${detail:-exit status $rc}); beads.role left unchanged" >&2
+            return 0
+            ;;
+    esac
     echo "gc-beads-bd: setting git config --global beads.role maintainer" >&2
     git config --global beads.role maintainer || die "failed to set git config beads.role"
 }
@@ -3800,10 +3825,6 @@ op_start() {
             if [ "$GC_PROBE_PORT_HOLDER_OWNED" = "true" ]; then
                 graceful_stop_owned_pid "$holder" || \
                     die "could not stop dolt server (PID $holder) holding port $DOLT_PORT without risking journal corruption (check $LOG_FILE)"
-            else
-                if [ -z "$gc_helper_bin" ]; then
-                    leave_foreign_port_holder_alone "$holder"
-                fi
             fi
         fi
     else
@@ -4223,6 +4244,16 @@ run_bd_init_pinned() {
     if [ "$force_init" = "true" ]; then
         set -- "$@" --force
     fi
+    # bd init takes its Dolt user from --server-user alone: with the flag
+    # absent it connects as root, ignoring the BEADS_DOLT_SERVER_USER that
+    # run_bd_pinned exports, while it still reads the password from
+    # BEADS_DOLT_PASSWORD (beads v1.3.4 storage/dolt applyConfigDefaults). A
+    # non-root user's password then reaches a root login and the server
+    # refuses it with Error 1045. Root stays implicit: it is bd's own default,
+    # and passing it would persist dolt_server_user in every default scope.
+    if [ -n "$DOLT_USER" ] && [ "$DOLT_USER" != "root" ]; then
+        set -- "$@" --server-user "$DOLT_USER"
+    fi
     run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || {
             dump_bd_init_forensics "$dolt_database"
@@ -4253,10 +4284,23 @@ run_bd_init_pinned_over_verified_empty() {
     local host="$4"
     local metadata_path="$dir/.beads/metadata.json"
     local stub_aside="$metadata_path.gc-init-stub"
+    local stub_project_id="" preinit_project_id_rows=""
     if [ -f "$metadata_path" ]; then
+        stub_project_id=$(read_metadata_string_field "$metadata_path" project_id)
         mv -f "$metadata_path" "$stub_aside" || die "could not set aside metadata stub for $dir before a plain bd init over a verified-empty store"
     fi
-    if ! run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+    # Whether the database already carried a _project_id decides, after the
+    # init, whose id bd recorded; see keep_stub_project_id_over_init_minted.
+    # It has to be read before bd init writes one.
+    if [ -n "$stub_project_id" ]; then
+        preinit_project_id_rows=$(bd_runtime_project_id_row_count "$dolt_database") || preinit_project_id_rows=""
+    fi
+    set -- init
+    # Same non-root --server-user rule as run_bd_init_pinned; see there.
+    if [ -n "$DOLT_USER" ] && [ "$DOLT_USER" != "root" ]; then
+        set -- "$@" --server-user "$DOLT_USER"
+    fi
+    if ! run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
         --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&-; then
         if [ -f "$stub_aside" ]; then
             mv -f "$stub_aside" "$metadata_path" || die "bd init failed for $dir, and could not restore the metadata stub set aside at $stub_aside; restore it manually before retrying"
@@ -4265,6 +4309,121 @@ run_bd_init_pinned_over_verified_empty() {
         die "bd init failed for $dir"
     fi
     rm -f "$stub_aside"
+    if [ -n "$stub_project_id" ]; then
+        keep_stub_project_id_over_init_minted "$dir" "$dolt_database" "$stub_project_id" "$preinit_project_id_rows"
+    fi
+}
+
+# valid_project_id_literal accepts the project ids this script splices into
+# SQL and sed: bd's minted UUIDs, gc's own ids (gc-local-<hex>, a
+# --dolt-database-derived name) and anything else made only of letters,
+# digits and . _ : -. An id outside that set is left alone, never quoted.
+valid_project_id_literal() {
+    case "$1" in
+        "") return 1 ;;
+        *[!a-zA-Z0-9._:-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# tabular_int_cell prints the last single-integer cell of dolt's default
+# tabular `sql -q` output (a "| 3 |" row) read from stdin, or nothing.
+tabular_int_cell() {
+    grep -E '^\| *[0-9]+ *\|$' | tail -1 | tr -d '| '
+}
+
+# bd_runtime_project_id_row_count prints how many _project_id rows database $1
+# holds: 0 when it has no metadata table at all. It returns 1, printing
+# nothing, when either query fails or answers with something unparseable, so a
+# caller can tell "no identity" from "could not tell". It goes through
+# server_sql, so it connects the way every other runtime-config write does.
+bd_runtime_project_id_row_count() {
+    local db="$1"
+    local output count
+    [ -n "$db" ] || return 1
+    valid_sql_name "$db" || return 1
+    output=$(server_sql "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '$db' AND table_name = 'metadata'" 2>/dev/null) || return 1
+    count=$(printf '%s\n' "$output" | tabular_int_cell)
+    case "$count" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$count" -eq 0 ]; then
+        echo 0
+        return 0
+    fi
+    output=$(server_sql "SELECT COUNT(*) AS cnt FROM \`$db\`.metadata WHERE \`key\` = '_project_id'" 2>/dev/null) || return 1
+    count=$(printf '%s\n' "$output" | tabular_int_cell)
+    case "$count" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    echo "$count"
+}
+
+# keep_stub_project_id_over_init_minted gives a plain bd init over a
+# verified-empty store the project identity a forced init would have kept.
+#
+# `bd init --force` keeps the project_id of the metadata.json it finds (beads
+# v1.3.4 cmd/bd/init.go resolveInitProjectID: a non-gateway init keeps a
+# non-empty local id), and bd has no flag or env to name one. The plain init
+# run_bd_init_pinned_over_verified_empty runs instead sets that metadata.json
+# aside first, so bd sees no local id and, over a database that carries no
+# _project_id either, mints a fresh UUID into metadata.json and the database's
+# metadata._project_id. On a scope gc init pre-seeded with an identity (the
+# external --dolt-host path writes .beads/identity.toml and stamps the same id
+# into the metadata.json stub) the minted UUID then disagrees with the
+# git-tracked identity, and ensure_project_identity refuses the scope with
+# PROJECT IDENTITY MISMATCH on the very first start.
+#
+# The minted id is replaced only when it is provably this init's own: the
+# database had no _project_id row before the init ($4 is "0"), and the row bd
+# left still holds the id bd wrote to metadata.json, which the compare-and-swap
+# UPDATE checks in the same statement. A database that already carried an id,
+# or one whose identity could not be read, keeps whatever bd recorded, so the
+# mismatch guard still refuses a store that belongs to another project. The
+# database row moves first: if anything after it fails, the canonical id is
+# already in the database, and ensure_project_identity repairs metadata.json
+# from the identity file instead of refusing.
+keep_stub_project_id_over_init_minted() {
+    local dir="$1" db="$2" stub_id="$3" preinit_rows="$4"
+    local metadata_path="$dir/.beads/metadata.json" minted minted_re output changed tmp
+    minted=$(read_metadata_string_field "$metadata_path" project_id)
+    if [ -z "$minted" ] || [ "$minted" = "$stub_id" ]; then
+        return 0
+    fi
+    if [ "$preinit_rows" != "0" ]; then
+        # bd adopted an id the database already carried, or the pre-init read
+        # did not answer: either way the id is not this init's to replace.
+        return 0
+    fi
+    valid_sql_name "$db" || return 0
+    if ! valid_project_id_literal "$stub_id" || ! valid_project_id_literal "$minted"; then
+        echo "warning: not restoring project identity '$stub_id' over the id bd init minted for '$db' ('$minted'): one of them has characters this script will not quote" >&2
+        return 0
+    fi
+    # One attempt, not server_sql_retry: that wrapper discards a successful
+    # query's output, and the row count it prints is the answer here.
+    output=$(server_sql "USE \`$db\`; UPDATE metadata SET value = '$stub_id' WHERE \`key\` = '_project_id' AND value = '$minted'; SELECT ROW_COUNT() AS changed" 2>&1) || {
+        echo "warning: could not restore project identity '$stub_id' over the id bd init minted for '$db': $output" >&2
+        return 0
+    }
+    changed=$(printf '%s\n' "$output" | tabular_int_cell)
+    if [ "$changed" != "1" ]; then
+        echo "warning: database '$db' no longer holds the project id bd init minted ('$minted'); leaving its identity for ensure_project_identity to check" >&2
+        return 0
+    fi
+    commit_bd_runtime_config "$db" "project identity" metadata
+    # Rewrite metadata.json through a copy that keeps bd's file mode.
+    minted_re=$(printf '%s' "$minted" | sed 's/\./\\./g')
+    tmp="$metadata_path.tmp.$$"
+    if cp -p "$metadata_path" "$tmp" &&
+        sed "s/\"project_id\"\([[:space:]]*\):\([[:space:]]*\)\"$minted_re\"/\"project_id\"\1:\2\"$stub_id\"/" "$metadata_path" > "$tmp" &&
+        [ "$(read_metadata_string_field "$tmp" project_id)" = "$stub_id" ] &&
+        mv -f "$tmp" "$metadata_path"; then
+        :
+    else
+        rm -f "$tmp"
+        echo "warning: restored project identity '$stub_id' in database '$db' but could not rewrite $metadata_path; ensure_project_identity repairs it from the identity file" >&2
+    fi
 }
 
 # require_proxied_idle_timeout dies unless gc projected the idle timeout it
@@ -4511,7 +4670,7 @@ op_init() {
     unset BEADS_DIR
     export BEADS_DIR="$beads_dir"
     ensure_beads_dir_permissions "$dir"
-    ensure_beads_role
+    ensure_beads_role "$dir"
 
     if [ -z "$dolt_database" ]; then
         # Compatibility fallback for direct gc-beads-bd invocations.

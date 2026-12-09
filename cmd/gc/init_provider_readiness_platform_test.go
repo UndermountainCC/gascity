@@ -478,3 +478,141 @@ func TestCheckHardDependenciesFallsBackToRawConfigWhenCompositionFails(t *testin
 		t.Fatalf("a tmux city with unreadable composition reported %v, want tmux missing", missingDepNames(got))
 	}
 }
+
+// TestCheckHardDependenciesRemoteStageSkipsHybridLocalLeg pins that a remote
+// stage (a pod or SSH host copy of the controller's city) does not require the
+// hybrid local leg's backend: that leg runs on the controller host. Every way a
+// directory becomes a remote stage counts: the pod environment initCityInPod
+// runs gc init with, the --remote-stage flag, and the on-disk record. The
+// controller host keeps the requirement, with the same message.
+func TestCheckHardDependenciesRemoteStageSkipsHybridLocalLeg(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "")
+	t.Setenv(remoteStageControllerEnv, "")
+	t.Setenv(remoteStageCityEnv, "")
+	setInitRemoteStage(t, "")
+	stubMissingTools(t, "herdr", "tmux")
+
+	hybridHerdr := writeHybridLegsCity(t, "herdr", "k8s")
+	host := checkHardDependencies(hybridHerdr)
+	if !containsDep(host, "herdr") {
+		t.Fatalf("host: a hybrid city with a herdr local leg and no herdr reported %v, want herdr missing", missingDepNames(host))
+	}
+	for _, dep := range host {
+		if dep.name == "herdr" && dep.installHint != unavailableBackendHint("herdr", "https://herdr.dev") {
+			t.Errorf("host: herdr install hint = %q, want the unchanged herdr hint", dep.installHint)
+		}
+	}
+
+	stages := []struct {
+		name  string
+		stage func(t *testing.T, city string)
+	}{
+		{name: "pod environment", stage: func(t *testing.T, _ string) {
+			t.Setenv(remoteStageControllerEnv, "/city")
+			t.Setenv(remoteStageCityEnv, "ctl")
+		}},
+		{name: "--remote-stage flag", stage: func(t *testing.T, _ string) { setInitRemoteStage(t, "/city") }},
+		{name: "remote-stage record", stage: func(t *testing.T, city string) {
+			if err := writeRemoteStage(city, remoteStage{ControllerCity: "ctl", ControllerPath: "/city"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range stages {
+		t.Run(tc.name, func(t *testing.T) {
+			city := writeHybridLegsCity(t, "herdr", "k8s")
+			tc.stage(t, city)
+			if got := checkHardDependencies(city); containsDep(got, "herdr") || containsDep(got, "tmux") {
+				t.Fatalf("remote stage: a hybrid(local=herdr, remote=k8s) city reported %v, want neither herdr nor tmux", missingDepNames(got))
+			}
+		})
+	}
+}
+
+// TestCheckHardDependenciesRemoteStageKeepsWhatTheStageSelects is the guard
+// against the remote-stage conditioning going too far: only the hybrid local
+// leg is dropped. A remote leg on tmux, a backend an agent pins directly, a
+// non-hybrid selection and an unreadable record keep their requirements.
+func TestCheckHardDependenciesRemoteStageKeepsWhatTheStageSelects(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "")
+	t.Setenv(remoteStageControllerEnv, "/city")
+	t.Setenv(remoteStageCityEnv, "ctl")
+	setInitRemoteStage(t, "")
+	stubMissingTools(t, "herdr", "tmux")
+
+	// The default local leg is tmux; on a remote stage it is not required.
+	if got := checkHardDependencies(writeHybridLegsCity(t, "", "k8s")); containsDep(got, "tmux") {
+		t.Errorf("remote stage: a hybrid city with the default tmux local leg reported %v, want no tmux", missingDepNames(got))
+	}
+	// A remote leg on tmux is what the stage runs.
+	if got := checkHardDependencies(writeHybridLegsCity(t, "herdr", "tmux")); !containsDep(got, "tmux") || containsDep(got, "herdr") {
+		t.Errorf("remote stage: hybrid(local=herdr, remote=tmux) reported %v, want tmux and not herdr", missingDepNames(got))
+	}
+	// A non-hybrid selection is unchanged.
+	if got := checkHardDependencies(writeSessionProviderCity(t, "herdr")); !containsDep(got, "herdr") {
+		t.Errorf("remote stage: a herdr city reported %v, want herdr missing", missingDepNames(got))
+	}
+	if got := checkHardDependencies(writeSessionProviderCity(t, "tmux")); !containsDep(got, "tmux") {
+		t.Errorf("remote stage: a tmux city reported %v, want tmux missing", missingDepNames(got))
+	}
+	// An agent pinned to herdr selects herdr directly, not through the leg.
+	pinned := writeHybridLegsCity(t, "herdr", "k8s")
+	body, err := os.ReadFile(filepath.Join(pinned, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, []byte("\n[[agent]]\nname = \"pinned\"\nsession = \"herdr\"\n")...)
+	if err := os.WriteFile(filepath.Join(pinned, "city.toml"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkHardDependencies(pinned); !containsDep(got, "herdr") {
+		t.Errorf("remote stage: an agent pinned to herdr reported %v, want herdr missing", missingDepNames(got))
+	}
+
+	// An unreadable record, without the stage environment or flag, keeps the
+	// controller host's requirements.
+	t.Setenv(remoteStageControllerEnv, "")
+	t.Setenv(remoteStageCityEnv, "")
+	unreadable := writeHybridLegsCity(t, "herdr", "k8s")
+	if err := os.MkdirAll(filepath.Join(unreadable, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(remoteStagePath(unreadable), []byte("controller_city = [unterminated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkHardDependencies(unreadable); !containsDep(got, "herdr") {
+		t.Errorf("an unreadable remote-stage record reported %v, want herdr missing (host requirements)", missingDepNames(got))
+	}
+}
+
+// TestSelectionResolvesToTmuxForSiteRemoteStageUsesRemoteLegOnly pins the
+// tmux half of the remote-stage conditioning on the selection helper itself.
+func TestSelectionResolvesToTmuxForSiteRemoteStageUsesRemoteLegOnly(t *testing.T) {
+	t.Setenv("GC_SESSION", "")
+	cases := []struct {
+		name          string
+		local, remote string
+		host, stage   bool
+	}{
+		{name: "default legs", host: true, stage: false},
+		{name: "herdr local, k8s remote", local: "herdr", remote: "k8s", host: false, stage: false},
+		{name: "unresolved local", local: "hrdr", remote: "k8s", host: true, stage: false},
+		{name: "herdr local, tmux remote", local: "herdr", remote: "tmux", host: true, stage: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.City{Session: config.SessionConfig{
+				Provider: "hybrid",
+				Hybrid:   config.HybridSessionConfig{Local: tc.local, Remote: tc.remote},
+			}}
+			if got := selectionResolvesToTmuxForSite(sessionRuntimeNamesForSite(cfg, true, false), cfg, false); got != tc.host {
+				t.Errorf("host = %v, want %v", got, tc.host)
+			}
+			if got := selectionResolvesToTmuxForSite(sessionRuntimeNamesForSite(cfg, true, true), cfg, true); got != tc.stage {
+				t.Errorf("remote stage = %v, want %v", got, tc.stage)
+			}
+		})
+	}
+}
