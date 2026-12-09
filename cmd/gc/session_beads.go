@@ -1973,29 +1973,14 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 				continue
 			}
 			beadSessionName := strings.TrimSpace(b.Metadata["session_name"])
-			if beadSessionName == spec.SessionName || keepsRequalifiedRuntimeName(b, cfg, cityName) {
+			// A row adopted from the canonical-singleton backing pool keeps the
+			// runtime name its pool create gave it; that name is its own, not a
+			// reconfiguration (keepsAdoptedPoolRuntimeName).
+			if beadSessionName == spec.SessionName || keepsRequalifiedRuntimeName(b, cfg, cityName) || keepsAdoptedPoolRuntimeName(b, spec) {
 				continue
 			}
-			// Canonical-singleton pool step-aside carve-out (ga-vixyn5.1): a
-			// pool instance's runtime name always carries poolRuntimeNameSuffix
-			// (session_name_lookup.go) so it never collides with the name a
-			// configured named session reserves. FindCanonicalNamedSessionInfo's
-			// alias pass legitimately adopts exactly this bead as canonical one
-			// tick earlier; treating that adoption as a genuine reconfiguration
-			// would contradict that decision instead of agreeing with it. The
-			// close attempt below still runs unchanged for this shape -- it
-			// already only closes an unassigned, stopped bead, and a no-work
-			// adopted pool bead recycling as reconfigured is correct, not the
-			// bug (TestK88_Observation_AdoptedPoolNamedBeadWithoutWorkIsClosedAsReconfigured).
-			// Only the failure side effect changes: this identity must not
-			// enter blockedReconfiguredNamedIdentities, since it was never a
-			// real reconfiguration conflict to begin with. The step-aside name is
-			// bounded exactly as poolRuntimeSessionName bounds it.
-			carveOut := spec.Agent != nil && spec.Agent.UsesCanonicalSingletonPoolIdentity() && beadSessionName == boundSessionNameLength(spec.SessionName+poolRuntimeNameSuffix)
 			if !closeSeatIfRuntimeStopped(store, sw, sp, sessionInfoFromBead(b), closeWhy{reason: "reconfigured", gate: closeGated}, now, stderr) {
-				if !carveOut {
-					blockedReconfiguredNamedIdentities[identity] = true
-				}
+				blockedReconfiguredNamedIdentities[identity] = true
 				continue
 			}
 			existing[i].Status = "closed"

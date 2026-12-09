@@ -185,20 +185,21 @@ func TestK88_Control_SyncRefreshesCommandOnPlainPoolBead(t *testing.T) {
 	}
 }
 
-// Observation (the other face of the same gate): with NO assigned work and the
-// runtime stopped, the adopted bead is not skipped but CLOSED as reconfigured.
-func TestK88_Observation_AdoptedPoolNamedBeadWithoutWorkIsClosedAsReconfigured(t *testing.T) {
+// The other face of the same gate: with NO assigned work and the runtime
+// stopped, the adopted bead keeps its own pool runtime name and stays open as
+// the named session (keepsAdoptedPoolRuntimeName), instead of being closed as
+// reconfigured and re-minted by the next routed wake under the same shape.
+func TestK88_AdoptedPoolNamedBeadWithoutWorkIsKept(t *testing.T) {
 	store := beads.NewMemStore()
 	cfg := k88Config()
 	sp := runtime.NewFake()
 	b := k88SeedSessionBead(t, store, k88PoolName, true, nil)
 
-	k88Sync(t, store, cfg, sp, k88NamedDesired(k88PoolName))
+	log := k88Sync(t, store, cfg, sp, k88NamedDesired(k88PoolName))
 
 	got, _ := store.Get(b.ID)
-	t.Logf("no-work adopted bead: status=%q close_reason=%q", got.Status, got.Metadata["close_reason"])
-	if got.Status != "closed" || got.Metadata["close_reason"] != session.CanonicalCloseReason("reconfigured") {
-		t.Fatalf("status=%q close_reason=%q, want closed/reconfigured", got.Status, got.Metadata["close_reason"])
+	if got.Status != "open" {
+		t.Fatalf("no-work adopted bead: status=%q close_reason=%q, want open\nstderr:\n%s", got.Status, got.Metadata["close_reason"], log)
 	}
 }
 
