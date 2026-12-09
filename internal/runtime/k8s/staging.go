@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -47,11 +48,11 @@ func stageFiles(ctx context.Context, ops k8sOps, podName string, cfg runtime.Con
 	workDirStaged := false
 	workDirIsCityRoot := ctrlCity != "" && filepath.Clean(cfg.WorkDir) == filepath.Clean(ctrlCity)
 	if cfg.WorkDir != "" && !workDirIsCityRoot {
-		copied, err := copyDirToPodInternal(ctx, ops, podName, "stage", cfg.WorkDir, podWorkDir, "")
+		stats, err := copyDirToPodInternal(ctx, ops, podName, "stage", cfg.WorkDir, podWorkDir, nil)
 		if err != nil {
 			return false, fmt.Errorf("staging workdir %s to %s: %w", cfg.WorkDir, podWorkDir, err)
 		}
-		workDirStaged = copied
+		workDirStaged = stats.Copied
 	}
 
 	if err := stageScopedStoreFiles(ctx, ops, podName, cfg, ctrlCity, podWorkDir); err != nil {
@@ -238,29 +239,111 @@ func waitForExecReady(ctx context.Context, ops k8sOps, podName string, timeout t
 	return fmt.Errorf("exec not ready in %s/%s after %s", podName, container, timeout)
 }
 
-// copyDirToPod copies a local directory into the pod via tar-based exec.
-func copyDirToPod(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir string) error {
-	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, "")
-	return err
-}
+// Pod copy rule. Every directory streamed into a pod leaves out Dolt server
+// state: a pod reaches Dolt over the network through the configured endpoint,
+// never through a copied data dir, and a .beads/dolt tree holds the host
+// server's databases, its logs, and its user and grant store
+// (.doltcfg/privileges.db, with password hashes). The city template copy made
+// by initCityInPod also leaves out the controller's runtime state; see
+// skipCityTemplateState.
 
-// copyDirToPodSkipping copies a local directory into the pod while omitting the
-// exact normalized relative subtree skipRel from the streamed archive.
-func copyDirToPodSkipping(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir, skipRel string) error {
-	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, skipRel)
-	return err
-}
+// podCopySkip reports whether a directory copy into a pod leaves out rel, a
+// path relative to the copied root. isDir reports whether rel is a directory
+// (not a symlink to one); a skipped directory is left out with its subtree.
+type podCopySkip func(rel string, isDir bool) bool
 
-// copyDirToPodInternal reports copied=true only when srcDir was a directory
-// and the streamed copy was acknowledged by the pod.
-func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir, skipRel string) (bool, error) {
-	normalizedSkipRel, err := validateSkipRel(skipRel)
-	if err != nil {
-		return false, err
+// skipPodDoltState leaves out every .beads/dolt subtree, at any depth: the
+// city store and each rig store. The rest of .beads stays: initBeadsInPod reads
+// metadata.json, the project identity, and config.yaml at the store root.
+func skipPodDoltState(rel string, _ bool) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == ".beads" && parts[i+1] == "dolt" {
+			return true
+		}
 	}
+	return false
+}
+
+// cityTemplateKeptRuntimePaths is what the city template keeps of the
+// controller's .gc runtime root, as slash-separated city-relative paths. gc
+// init --from never copies .gc into the pod's city (initFromSkip in
+// cmd/gc/cmd_init.go), so the template needs only what loading its city.toml
+// can read: fetched pack and include sources, system packs, and the site
+// binding. Everything else under .gc (runtime/ traces, events and usage logs,
+// services, agents, locks, nudges) is controller state.
+var cityTemplateKeptRuntimePaths = []string{
+	citylayout.CacheRoot,
+	citylayout.SystemRoot,
+	citylayout.RuntimeRoot + "/site.toml",
+}
+
+// skipCityTemplateState is the rule for the city template copy into
+// /tmp/city-src. Besides Dolt server state at any depth (skipPodDoltState), it
+// leaves out the city's bd backup artifacts (.dolt-backup, a copy of every
+// bead database), Dolt's global config dir (.dolt), and the .gc runtime root
+// except cityTemplateKeptRuntimePaths.
+func skipCityTemplateState(rel string, isDir bool) bool {
+	if skipPodDoltState(rel, isDir) {
+		return true
+	}
+	slashRel := filepath.ToSlash(rel)
+	top, rest, _ := strings.Cut(slashRel, "/")
+	switch top {
+	case ".dolt-backup", ".dolt":
+		return true
+	case citylayout.RuntimeRoot:
+		if rest == "" {
+			return false
+		}
+		for _, keep := range cityTemplateKeptRuntimePaths {
+			if slashRel == keep || strings.HasPrefix(slashRel, keep+"/") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// skipExactSubtree extends skip to leave out the exact normalized relative
+// subtree skipRel too. An empty skipRel adds nothing.
+func skipExactSubtree(skip podCopySkip, skipRel string) podCopySkip {
+	if skipRel == "" {
+		return skip
+	}
+	return func(rel string, isDir bool) bool {
+		return rel == skipRel || (skip != nil && skip(rel, isDir))
+	}
+}
+
+// podCopyStats describes one directory copy into a pod.
+type podCopyStats struct {
+	// Copied is true only when the source was a directory and the pod
+	// acknowledged the streamed copy.
+	Copied bool
+	// Entries counts the tar entries streamed: files, directories and
+	// dereferenced symlinks.
+	Entries int
+	// Bytes counts the tar stream bytes written, headers and padding included.
+	Bytes int64
+}
+
+// copyDirToPod copies a local directory into the pod via tar-based exec,
+// leaving out Dolt server state (skipPodDoltState).
+func copyDirToPod(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir string) error {
+	_, err := copyDirToPodInternal(ctx, ops, podName, container, srcDir, dstDir, nil)
+	return err
+}
+
+// copyDirToPodInternal streams srcDir into dstDir in the pod, leaving out what
+// skipPodDoltState or skip selects. A source that is not a directory is
+// skipped silently and reported with Copied false.
+func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, srcDir, dstDir string, skip podCopySkip) (podCopyStats, error) {
+	var stats podCopyStats
 	info, err := os.Stat(srcDir)
 	if err != nil || !info.IsDir() {
-		return false, nil // skip silently if not a directory
+		return stats, nil // skip silently if not a directory
 	}
 
 	// Create destination directory in the pod.
@@ -271,7 +354,10 @@ func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, s
 	// tar extractor so the archive is never held in memory.
 	err = streamArchive(
 		func(w io.Writer, entriesComplete func()) error {
-			if err := tarDirSkippingWithWalkComplete(srcDir, normalizedSkipRel, w, entriesComplete); err != nil {
+			cw := &countingWriter{w: w}
+			entries, err := tarDirWithSkip(srcDir, podCopySkipWithDoltState(skip), cw, entriesComplete)
+			stats.Entries, stats.Bytes = entries, cw.n
+			if err != nil {
 				return fmt.Errorf("creating tar of %s: %w", srcDir, err)
 			}
 			return nil
@@ -287,9 +373,32 @@ func copyDirToPodInternal(ctx context.Context, ops k8sOps, podName, container, s
 			return nil
 		})
 	if err != nil {
-		return false, fmt.Errorf("copying directory %s to pod %s:%s: %w", srcDir, podName, dstDir, err)
+		return stats, fmt.Errorf("copying directory %s to pod %s:%s: %w", srcDir, podName, dstDir, err)
 	}
-	return true, nil
+	stats.Copied = true
+	return stats, nil
+}
+
+// podCopySkipWithDoltState adds skipPodDoltState to skip.
+func podCopySkipWithDoltState(skip podCopySkip) podCopySkip {
+	if skip == nil {
+		return skipPodDoltState
+	}
+	return func(rel string, isDir bool) bool {
+		return skipPodDoltState(rel, isDir) || skip(rel, isDir)
+	}
+}
+
+// countingWriter counts the bytes written through it.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func validateSkipRel(skipRel string) (string, error) {
@@ -414,30 +523,28 @@ func copyToPod(ctx context.Context, ops k8sOps, podName, container, src, dst str
 // The end-of-archive trailer is written only on success. Some tar extractors
 // also accept a stream with no trailer, so callers must check the producer error.
 func tarDir(dir string, w io.Writer) error {
-	return tarDirWithWalkComplete(dir, w, nil)
+	_, err := tarDirWithSkip(dir, nil, w, nil)
+	return err
 }
 
-func tarDirWithWalkComplete(dir string, w io.Writer, onComplete func()) error {
-	return tarDirSkippingWithWalkComplete(dir, "", w, onComplete)
-}
-
-func tarDirSkippingWithWalkComplete(dir, skipRel string, w io.Writer, onComplete func()) error {
-	normalizedSkipRel, err := validateSkipRel(skipRel)
-	if err != nil {
-		return err
-	}
+// tarDirWithSkip archives dir, leaving out what skip selects, and returns the
+// number of entries written. onComplete runs once every entry is written,
+// before the trailer.
+func tarDirWithSkip(dir string, skip podCopySkip, w io.Writer, onComplete func()) (int, error) {
 	tw := tar.NewWriter(w)
-	if err := walkTarSkipping(dir, tw, normalizedSkipRel); err != nil {
-		return err
+	entries, err := walkTarSkipping(dir, tw, skip)
+	if err != nil {
+		return entries, err
 	}
 	if onComplete != nil {
 		onComplete()
 	}
-	return tw.Close()
+	return entries, tw.Close()
 }
 
-func walkTarSkipping(dir string, tw *tar.Writer, skipRel string) error {
-	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+func walkTarSkipping(dir string, tw *tar.Writer, skip podCopySkip) (int, error) {
+	entries := 0
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -449,7 +556,9 @@ func walkTarSkipping(dir string, tw *tar.Writer, skipRel string) error {
 		if rel == "." {
 			return nil
 		}
-		if skipRel != "" && rel == skipRel {
+		if skip != nil && skip(rel, info.IsDir()) {
+			// SkipDir only for a directory: returned for a file it would
+			// drop the rest of the file's parent directory.
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -488,6 +597,7 @@ func walkTarSkipping(dir string, tw *tar.Writer, skipRel string) error {
 		if err := tw.WriteHeader(header); err != nil {
 			return err
 		}
+		entries++
 
 		if info.IsDir() {
 			return nil
@@ -503,6 +613,7 @@ func walkTarSkipping(dir string, tw *tar.Writer, skipRel string) error {
 		_, err = io.CopyN(tw, f, header.Size)
 		return err
 	})
+	return entries, err
 }
 
 // tarFile creates a tar archive containing a single file.

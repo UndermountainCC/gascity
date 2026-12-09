@@ -1545,6 +1545,10 @@ func (cr *CityRuntime) tick(
 		p.completed = true
 		return
 	}
+	// A remote runtime answers each session's repeated reads in this pass
+	// from one batched read of the session (runtime.ObservationScopeProvider).
+	// A provider a config reload swaps in mid-pass reads directly.
+	defer runtime.OpenObservationScope(cr.sp)()
 	if !cr.runTickPhases(p, cr.tickPhases()) {
 		return
 	}
@@ -2071,7 +2075,10 @@ func (cr *CityRuntime) startupReconcile(ctx context.Context) bool {
 	if cr.runsV2() {
 		phases = v2StartupPhases
 	}
-	p.completed = cr.runTickPhases(p, phases)
+	p.completed = func() bool {
+		defer runtime.OpenObservationScope(cr.sp)() // as in tick
+		return cr.runTickPhases(p, phases)
+	}()
 	if p.completed && cr.runsV2() {
 		p.completed = cr.bootV2(ctx)
 	}

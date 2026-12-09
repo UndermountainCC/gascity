@@ -35,3 +35,23 @@ another `secretKeyRef`, never a plain value, and a projected name drops the
 plain controller value. Refuse such a pod with
 `ErrPodDoltCredentialsUnconfigured` when it would get no Dolt user, before
 `Start` touches any existing Pod.
+
+## What a copy into a pod leaves out
+
+Every directory streamed into a pod (`copyDirToPodInternal`) leaves out each
+`.beads/dolt` subtree, at any depth: Dolt server data, its logs, and its user
+and grant store (`.doltcfg/privileges.db`). A pod reaches Dolt only over the
+network. Keep the rest of `.beads`, because `initBeadsInPod` needs
+`metadata.json`, the project identity, and `config.yaml` at the store root.
+
+The city template copy into `/tmp/city-src` (`initCityInPod`) also leaves out:
+
+- `.dolt-backup` (bd backups of every database) and `.dolt` at the city root;
+- the whole `.gc` runtime root, except `cityTemplateKeptRuntimePaths`
+  (`.gc/cache`, `.gc/system`, `.gc/site.toml`).
+
+`gc init --from` never copies `.gc` or any `.beads` into the pod's city
+(`initFromSkip` in `cmd/gc/cmd_init.go`). Change the rule in `staging.go`
+(`skipPodDoltState`, `skipCityTemplateState`) and nowhere else; the
+`TestInitCityInPodLeavesOutDoltAndRuntimeState` test pins it. Each start logs
+the template payload (`gc: k8s: copied city template ...: N entries, B bytes`).

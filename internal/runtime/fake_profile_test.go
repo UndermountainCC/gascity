@@ -64,6 +64,7 @@ var optionalInterfaces = map[string]reflect.Type{
 	"LocalTranscriptProvider":         reflect.TypeFor[runtime.LocalTranscriptProvider](),
 	"LivenessObserver":                reflect.TypeFor[runtime.LivenessObserver](),
 	"LivenessObserverWithError":       reflect.TypeFor[runtime.LivenessObserverWithError](),
+	"ObservationScopeProvider":        reflect.TypeFor[runtime.ObservationScopeProvider](),
 	"ProcessTableScanner":             reflect.TypeFor[runtime.ProcessTableScanner](),
 	"ProgramCaptureHealer":            reflect.TypeFor[runtime.ProgramCaptureHealer](),
 	"ProgramStatusHoldProvider":       reflect.TypeFor[runtime.ProgramStatusHoldProvider](),
