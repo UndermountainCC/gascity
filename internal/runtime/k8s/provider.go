@@ -87,6 +87,7 @@ type Provider struct {
 	secretMounts       []runtime.K8sSecretMount
 	postStartSettle    time.Duration      // settle time before post-start liveness check
 	stderr             io.Writer          // warning output (default os.Stderr)
+	info               io.Writer          // informational output, such as the city template payload (default os.Stderr; nil drops it)
 	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
 	now                func() time.Time   // the poke ledger's clock; nil is time.Now
 	scope              observationScope   // batched reads inside an open observation scope (observation_scope.go)
@@ -183,6 +184,7 @@ func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecr
 		podSecurity:        podSecurity,
 		postStartSettle:    3 * time.Second,
 		stderr:             os.Stderr,
+		info:               os.Stderr,
 		nodeSelector:       scheduling.nodeSelector,
 		tolerations:        scheduling.tolerations,
 		affinity:           scheduling.affinity,
@@ -398,7 +400,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		// Initialize the city inside the pod.
 		if ctrlCity != "" {
 			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
-			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity, p.stderr); err != nil {
+			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity, p.info); err != nil {
 				cleanup("City initialization failed")
 				return fmt.Errorf("initializing City in pod for session %q: %w", name, err)
 			}
