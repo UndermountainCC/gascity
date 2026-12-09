@@ -20,3 +20,18 @@ UID 0 for account creation, sudoers setup, ownership changes, and `su`. Keep
 standalone use intact, but reject it when any UID, GID, or `fsGroup` is
 explicitly configured through TOML or `GC_K8S_*` environment overrides. Do not
 describe those Pods as Restricted-compatible.
+
+## Pod bd against a bd-owned Dolt scope
+
+A bd-owned scope (`GC_DOLT_LOCAL_ONLY=1`: proxied-server or direct-local) is
+reached from a pod only through the configured `GC_K8S_DOLT_HOST/PORT`, so the
+pod's bd must run in plain server mode. Before bd first reads it,
+`initBeadsInPod` rewrites the pod's copy of `.beads/metadata.json` from
+`dolt_mode=proxied-server` to `server`; never edit the controller's file. bd
+reads only `BEADS_DOLT_SERVER_USER` and `BEADS_DOLT_PASSWORD`, and with no user
+it logs in as root with no password. A `secret_env` projection of
+`GC_DOLT_USER`/`GC_DOLT_PASSWORD` is therefore duplicated under the bd names as
+another `secretKeyRef`, never a plain value, and a projected name drops the
+plain controller value. Refuse such a pod with
+`ErrPodDoltCredentialsUnconfigured` when it would get no Dolt user, before
+`Start` touches any existing Pod.
