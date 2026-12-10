@@ -507,3 +507,66 @@ func TestRealizePools_RefundAfterDependencyFlushKeepsPoolOrder(t *testing.T) {
 		t.Fatalf("realized templates = %v, want rig/gamma=1 rig/w-1=0 (gamma takes w's refund)", templates)
 	}
 }
+
+// twoPoolOneTokenCity is a city whose create budget holds one token for two
+// one-request pools, alpha ahead of beta.
+func twoPoolOneTokenCity() *config.City {
+	maxWakes := 1
+	return &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Daemon:    config.DaemonConfig{MaxWakesPerTick: &maxWakes},
+		Agents: []config.Agent{
+			{Name: "alpha", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)},
+			{Name: "beta", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)},
+		},
+	}
+}
+
+// TestRealizePools_DeferralStreakEndsWhenRefundPlansTheCreate pins the pool
+// aging hook under the create wave: a pool settles its deferral streak once
+// per realization, over all of its waves. beta is refused in the first wave,
+// alpha's create fails and refunds, and beta plans its create in the refund
+// follow-up, so beta's streak ends, as it would serially. alpha planned a
+// create, so it carries no streak either.
+func TestRealizePools_DeferralStreakEndsWhenRefundPlansTheCreate(t *testing.T) {
+	f := newPoolWaveFixture(t, twoPoolOneTokenCity(), &templateFailingPoolCreateStore{MemStore: beads.NewMemStore(), template: "alpha"}, nil)
+	poolSessionCreateDeferrals.settle(f.bp.cityPath, "beta", true)
+
+	desired, stats := f.realizeInWave()
+
+	templates := map[string]int{}
+	for _, tp := range desired {
+		templates[tp.TemplateName]++
+	}
+	if templates["alpha"] != 0 || templates["beta"] != 1 || stats.waves != 2 {
+		t.Fatalf("realized templates = %v over %d waves, want alpha=0 beta=1 over 2 waves (beta takes alpha's refund); stderr=%q", templates, stats.waves, f.stderr.String())
+	}
+	for _, template := range []string{"alpha", "beta"} {
+		if got := poolSessionCreateDeferrals.deferred(f.bp.cityPath, template); got != 0 {
+			t.Fatalf("%s deferral streak = %d after a realization that planned it a create, want 0", template, got)
+		}
+	}
+}
+
+// TestRealizePools_DeferralStreakGrowsWhenBudgetRefusesEveryWave is the
+// counterpart: with no refund, beta is refused and never planned a create, so
+// its streak grows by exactly one for the realization, not once per wave.
+func TestRealizePools_DeferralStreakGrowsWhenBudgetRefusesEveryWave(t *testing.T) {
+	f := newPoolWaveFixture(t, twoPoolOneTokenCity(), beads.NewMemStore(), nil)
+
+	desired, _ := f.realizeInWave()
+
+	templates := map[string]int{}
+	for _, tp := range desired {
+		templates[tp.TemplateName]++
+	}
+	if templates["alpha"] != 1 || templates["beta"] != 0 {
+		t.Fatalf("realized templates = %v, want alpha=1 beta=0; stderr=%q", templates, f.stderr.String())
+	}
+	if got := poolSessionCreateDeferrals.deferred(f.bp.cityPath, "beta"); got != 1 {
+		t.Fatalf("beta deferral streak = %d after one refused realization, want 1", got)
+	}
+	if got := poolSessionCreateDeferrals.deferred(f.bp.cityPath, "alpha"); got != 0 {
+		t.Fatalf("alpha deferral streak = %d after a realization that planned it a create, want 0", got)
+	}
+}
