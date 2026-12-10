@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -90,7 +91,10 @@ func assertRoute(t *testing.T, r runtime.Router, session, wantLabel string, want
 func TestNewHybridProviderDefaultLegs(t *testing.T) {
 	t.Setenv("GC_HYBRID_REMOTE_MATCH", "")
 	rec := newLegRecorder(t)
-	sc := config.SessionConfig{Provider: "hybrid", RemoteMatch: "worker", Socket: "sock"}
+	sc := config.SessionConfig{
+		Provider: "hybrid", RemoteMatch: "worker", Socket: "sock",
+		K8s: config.K8sConfig{SecretEnv: []config.K8sSecretEnv{{Name: "TOKEN", Secret: "agent-secrets", Key: "token"}}},
+	}
 	p, err := newHybridProvider(rec.reg, sc, "city", "/city/path")
 	if err != nil {
 		t.Fatalf("newHybridProvider: %v", err)
@@ -101,7 +105,7 @@ func TestNewHybridProviderDefaultLegs(t *testing.T) {
 	local := rec.built(t, "tmux")
 	remote := rec.built(t, "k8s")
 	for _, c := range []legCall{local, remote} {
-		if c.sc != sc || c.cityName != "city" || c.cityPath != "/city/path" {
+		if !reflect.DeepEqual(c.sc, sc) || c.cityName != "city" || c.cityPath != "/city/path" {
 			t.Errorf("factory %q got (sc=%+v, city=%q, path=%q), want the hybrid's own arguments", c.name, c.sc, c.cityName, c.cityPath)
 		}
 	}
