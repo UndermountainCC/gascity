@@ -3158,13 +3158,101 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 // assignee fan-out above can combine several independently-predicated reads'
 // raw rows before a single applyListQuery pass runs over all of them,
 // instead of each read sorting and limiting on its own.
+//
+// A query naming IDs reads only those rows: the IDs go to bd as --id, at most
+// bdListIDChunkSize per bd list, so a 1-4 root reconcile read stops hydrating
+// the whole ledger (gcs-opz7). Several chunks are combined like the assignee
+// fan-out combines its reads. IDs bd's --id cannot carry exactly (see
+// bdListIDChunks) leave the read unpredicated on IDs, as before;
+// applyListQuery still applies IDs to every row either way.
 func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, error) {
+	chunks := bdListIDChunks(query.IDs)
+	if len(chunks) == 0 {
+		return s.fetchViaBDListChunk(query, "")
+	}
+	var (
+		merged  []Bead
+		partial *PartialResultError
+	)
+	seen := make(map[string]bool)
+	for _, chunk := range chunks {
+		rows, chunkPartial, err := s.fetchViaBDListChunk(query, chunk)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, row := range rows {
+			if seen[row.ID] {
+				continue
+			}
+			seen[row.ID] = true
+			merged = append(merged, row)
+		}
+		if chunkPartial != nil && partial == nil {
+			partial = chunkPartial
+		}
+	}
+	if len(chunks) > 1 && query.Sort == SortDefault {
+		sortBeadsNativeListDefaultOrder(merged)
+	}
+	return merged, partial, nil
+}
+
+// bdListIDChunkSize bounds how many IDs one bd list --id carries, keeping
+// the argv and bd's IN-list modest for a long IDs query.
+const bdListIDChunkSize = 200
+
+// bdListIDChunks returns ids deduplicated and joined into bd list --id
+// values of at most bdListIDChunkSize IDs each, or nil when ids is empty or
+// any ID cannot reach bd exactly. bd splits the --id value on commas and
+// trims whitespace from each piece, so an ID that is empty, holds a comma, or
+// carries surrounding whitespace (or any byte outside printable ASCII) would
+// reach bd as a different ID, and the read would miss its row. One such ID
+// keeps the whole read unpredicated on IDs; IDs stays the Go-side filter.
+func bdListIDChunks(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if !isBdListIDFlagSafe(id) {
+			return nil
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	chunks := make([]string, 0, (len(unique)+bdListIDChunkSize-1)/bdListIDChunkSize)
+	for start := 0; start < len(unique); start += bdListIDChunkSize {
+		end := min(start+bdListIDChunkSize, len(unique))
+		chunks = append(chunks, strings.Join(unique[start:end], ","))
+	}
+	return chunks
+}
+
+// isBdListIDFlagSafe reports whether id reaches bd unchanged inside a
+// comma-separated bd list --id value.
+func isBdListIDFlagSafe(id string) bool {
+	return isExactIDQueryable(id) &&
+		!strings.Contains(id, ",") &&
+		strings.TrimSpace(id) == id
+}
+
+// fetchViaBDListChunk runs one bd list for query. idChunk, when set, is a
+// comma-joined --id value from bdListIDChunks.
+func (s *BdStore) fetchViaBDListChunk(query ListQuery, idChunk string) ([]Bead, *PartialResultError, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
 	if bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
 		limit = 0
 	}
 	args := []string{"list", "--json"}
+	if idChunk != "" {
+		// The = form keeps an ID that begins with "-" a value, not a flag.
+		args = append(args, "--id="+idChunk)
+	}
 	if serverQuery.Label != "" {
 		args = append(args, "--label="+serverQuery.Label)
 	}
@@ -3260,9 +3348,11 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// IDs reach bd as --id only when bdListIDChunks can carry every one of
+	// them, and then possibly over several bd list calls, so a bd-side limit
+	// could cut a chunk, or the unpredicated read, before the IDs filter
+	// runs. An IDs read returns at most len(IDs) rows when pushed down, so
+	// cutting it Go-side costs nothing.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -3338,7 +3428,110 @@ func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
 // <filters>"`. The installed bd list surface does not expose ephemeral rows, so
 // TierWisps and TierBoth must union this path with bd list results.
+//
+// A query naming at most bdQueryIDFanOutMax IDs reads each by an exact
+// id="<id>" clause instead (see listEphemeralByIDs), so it no longer scans
+// every ephemeral row (gcs-opz7).
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
+	if ids := bdQueryFanOutIDs(query.IDs); ids != nil {
+		return s.listEphemeralByIDs(query, ids)
+	}
+	return s.listEphemeralWhere(query, "")
+}
+
+// bdQueryIDFanOutMax is the most IDs listEphemeral reads one bd query per
+// ID for; a longer IDs list keeps the single ephemeral scan.
+const bdQueryIDFanOutMax = 16
+
+// bdQueryFanOutIDs returns ids deduplicated when listEphemeral may read them
+// one exact-ID bd query each, or nil when ids is empty, longer than
+// bdQueryIDFanOutMax, or holds an ID no exact clause can carry. bd query
+// compiles an OR of id clauses to an in-memory filter over every ephemeral
+// row, so the IDs cannot share one query. A value ending in "*" is a prefix
+// match to bd, and isExactIDQueryable admits only bytes strconv.Quote leaves
+// as they are.
+func bdQueryFanOutIDs(ids []string) []string {
+	if len(ids) == 0 || len(ids) > bdQueryIDFanOutMax {
+		return nil
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if !isExactIDQueryable(id) || strings.HasSuffix(id, "*") {
+			return nil
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	return unique
+}
+
+// listEphemeralByIDs reads query's ephemeral rows as one bd query per ID in
+// ids, at most bdListAssigneeFanOutLimit at once, each carrying query's other
+// clauses plus id="<id>". The reads are combined in ids' order, so the error
+// a failed read reports is that of the first ID in that order. A
+// partial-parse result keeps its rows and reports the first such error, as
+// listEphemeral does.
+func (s *BdStore) listEphemeralByIDs(query ListQuery, ids []string) ([]Bead, error) {
+	type idRead struct {
+		rows []Bead
+		err  error
+	}
+	reads := make([]idRead, len(ids))
+	slots := make(chan struct{}, bdListAssigneeFanOutLimit)
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func(read *idRead, clause string) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			read.rows, read.err = s.listEphemeralWhere(query, clause)
+		}(&reads[i], "id="+strconv.Quote(id))
+	}
+	wg.Wait()
+	var (
+		merged     []Bead
+		partialErr *PartialResultError
+	)
+	seen := make(map[string]bool)
+	for _, read := range reads {
+		if read.err != nil {
+			var partial *PartialResultError
+			if !errors.As(read.err, &partial) {
+				return nil, read.err
+			}
+			if partialErr == nil {
+				partialErr = partial
+			}
+		}
+		for _, row := range read.rows {
+			if seen[row.ID] {
+				continue
+			}
+			seen[row.ID] = true
+			merged = append(merged, row)
+		}
+	}
+	if query.Sort == SortDefault {
+		sortBeadsNativeListDefaultOrder(merged)
+	}
+	filtered := applyListQuery(merged, query)
+	if partialErr != nil {
+		if len(filtered) > 0 {
+			return filtered, partialErr
+		}
+		return filtered, fmt.Errorf("bd query: %w", partialErr.Err)
+	}
+	return filtered, nil
+}
+
+// listEphemeralWhere runs listEphemeral's bd query, with extraClause, when
+// set, joined to its other clauses by AND.
+func (s *BdStore) listEphemeralWhere(query ListQuery, extraClause string) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}
 	serverFilteredOnly := !clientFilteredAssignees
@@ -3351,6 +3544,9 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	if extraClause != "" {
+		clauses = append(clauses, extraClause)
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
@@ -3369,6 +3565,11 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
 		if isBdQueryUnsupported(err) {
+			return nil, nil
+		}
+		// An exact-ID read that bd answers "no issue found" is a miss, as
+		// getEphemeralByID has it; bd 1.3.4 answers [] instead.
+		if extraClause != "" && isBdNoIssueMatch(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("bd query (wisps): %w", err)
@@ -3461,7 +3662,9 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 	// SeekAfter: the compound (created_at, id) boundary is resolved Go-side
 	// (identical tie-break to the in-memory sort), not via a bd query flag, so
 	// a bd-side limit would cut rows before that filter runs — same class as
-	// CreatedBefore. So are IDs, as bdListRequiresClientLimit has it for bd list.
+	// CreatedBefore. So are IDs: listEphemeralByIDs reads them one query per
+	// ID and a longer list reads unpredicated on IDs, as bdListRequiresClientLimit
+	// has it for bd list.
 	return query.Sort == SortDefault &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
@@ -3844,11 +4047,12 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 
 // blockerStatuses looks up status and gc.work_outcome for ids via a single
 // batched "bd show" call, the same command Get uses for one ID at a time.
-// This must not go through List: List filters IDs Go-side only (see
-// bdListRequiresClientLimit), so an IDs-filtered List fetches unbounded — here
-// "every closed bead in both tiers of the whole ledger", once per federated
-// leg with a blocking dependency — and that dominated gc ready's wall clock
-// (ga-ntr7gn). bd show resolves exactly the requested IDs instead, in one call.
+// This does not go through List: an IDs-filtered List reads every closed
+// bead in both tiers of the whole ledger whenever an ID is one bd list --id
+// cannot carry (bdListIDChunks), and its wisp leg is one bd query per ID
+// (listEphemeralByIDs). Reading unbounded, once per federated leg with a
+// blocking dependency, dominated gc ready's wall clock (ga-ntr7gn). bd show
+// resolves exactly the requested IDs instead, in one call.
 //
 // bd show only queries the issues table, so a blocking dependency on a
 // wisp/ephemeral-tier bead is never in its reply. Nor is an omitted ID

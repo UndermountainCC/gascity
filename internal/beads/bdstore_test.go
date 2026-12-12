@@ -3926,17 +3926,16 @@ func TestBdStoreListPushesCallerLimitForIssuesTierDefaultSort(t *testing.T) {
 	}
 }
 
-// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — a Go-side-
-// only residual filter bd list has no flag for — still forces --limit 0 so a
-// bd-side limit can never truncate before the ID match runs.
+// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs reach bd list
+// as --id and still force --limit 0: the caller's limit is cut Go-side after
+// the IDs filter, never by bd.
 func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0`: {
+		`bd list --json --id=bd-b --label=bounded-caller --include-infra --include-gates --limit 0`: {
 			out: []byte(`[
-				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}
 			]`),
 		},
@@ -3947,7 +3946,228 @@ func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 		t.Fatalf("List: %v", err)
 	}
 	if len(got) != 1 || got[0].ID != "bd-b" {
-		t.Fatalf("got = %+v, want single bd-b matched Go-side after unbounded fetch", got)
+		t.Fatalf("got = %+v, want single bd-b", got)
+	}
+}
+
+// idPushdownBd is a fake bd that records every call and answers like bd
+// 1.3.4: bd list --id=a,b returns the issues-table rows with those ids, bd
+// query "ephemeral=true AND id=\"x\"" the wisp row x, and a read without an
+// id predicate every row of its tier.
+type idPushdownBd struct {
+	t         *testing.T
+	issues    []string
+	ephemeral []string
+	mu        sync.Mutex
+	calls     []string
+}
+
+func (f *idPushdownBd) runner(_, name string, args ...string) ([]byte, error) {
+	full := name + " " + strings.Join(args, " ")
+	f.mu.Lock()
+	f.calls = append(f.calls, full)
+	f.mu.Unlock()
+	rowsJSON := func(ids []string, ephemeral bool) ([]byte, error) {
+		out := make([]map[string]any, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, map[string]any{
+				"id": id, "title": id, "status": "closed", "issue_type": "task",
+				"created_at": "2026-12-12T00:00:00Z", "ephemeral": ephemeral,
+			})
+		}
+		return json.Marshal(out)
+	}
+	keep := func(pool []string, want map[string]bool) []string {
+		if want == nil {
+			return pool
+		}
+		var kept []string
+		for _, id := range pool {
+			if want[id] {
+				kept = append(kept, id)
+			}
+		}
+		return kept
+	}
+	switch {
+	case len(args) > 0 && args[0] == "list":
+		var want map[string]bool
+		for _, arg := range args {
+			if v, ok := strings.CutPrefix(arg, "--id="); ok {
+				want = map[string]bool{}
+				for _, id := range strings.Split(v, ",") {
+					want[id] = true
+				}
+			}
+		}
+		return rowsJSON(keep(f.issues, want), false)
+	case len(args) > 2 && args[0] == "query":
+		var want map[string]bool
+		for _, clause := range strings.Split(args[2], " AND ") {
+			if strings.Contains(clause, " OR ") {
+				f.t.Errorf("bd query %q: an OR of ids makes bd scan every ephemeral row", args[2])
+			}
+			if v, ok := strings.CutPrefix(clause, "id="); ok {
+				want = map[string]bool{unquoteBdQueryValue(f.t, v): true}
+			}
+		}
+		return rowsJSON(keep(f.ephemeral, want), true)
+	}
+	return nil, fmt.Errorf("unexpected command: %s", full)
+}
+
+func (f *idPushdownBd) commands(prefix string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, prefix) {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+// TestBdStoreListPushesIDsDownBothTiers pins the reconcile-roots read
+// (executionevent.CompletedFactIndex.ReconcileRoots): a closed-inclusive,
+// both-tier IDs query reaches bd list as --id and the wisp leg as one exact
+// id="…" bd query per ID, so neither leg reads the whole ledger (gcs-opz7).
+func TestBdStoreListPushesIDsDownBothTiers(t *testing.T) {
+	fake := &idPushdownBd{
+		t:         t,
+		issues:    []string{"bd-root", "bd-other-1", "bd-other-2"},
+		ephemeral: []string{"bd-wisp-root", "bd-wisp-other"},
+	}
+	s := beads.NewBdStore("/city", fake.runner)
+
+	got, err := s.List(beads.ListQuery{
+		IDs:           []string{"bd-root", "bd-wisp-root", "bd-gone", "bd-root"},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	gotIDs := fanoutIDs(got)
+	slices.Sort(gotIDs)
+	if want := []string{"bd-root", "bd-wisp-root"}; !slices.Equal(gotIDs, want) {
+		t.Fatalf("List ids = %v, want %v (calls %v)", gotIDs, want, fake.calls)
+	}
+
+	lists := fake.commands("bd list ")
+	if len(lists) != 1 || !strings.Contains(lists[0], " --id=bd-root,bd-wisp-root,bd-gone ") {
+		t.Fatalf("bd list calls = %q, want one carrying --id=bd-root,bd-wisp-root,bd-gone", lists)
+	}
+	queries := fake.commands("bd query ")
+	slices.Sort(queries)
+	want := []string{
+		`bd query --json ephemeral=true AND id="bd-gone" --all --limit 0`,
+		`bd query --json ephemeral=true AND id="bd-root" --all --limit 0`,
+		`bd query --json ephemeral=true AND id="bd-wisp-root" --all --limit 0`,
+	}
+	if !slices.Equal(queries, want) {
+		t.Fatalf("bd query calls = %q, want %q", queries, want)
+	}
+}
+
+// TestBdStoreListIDsKeepsTierOfWispShapedRows pins the tier contract
+// against what bd 1.3.4 does with --id: when every id looks like a wisp
+// ("-wisp-"), bd list answers from the wisps table too and returns the
+// ephemeral row, which the unpredicated bd list never did. TierIssues still
+// drops it, and TierBoth keeps one copy, the ephemeral one.
+func TestBdStoreListIDsKeepsTierOfWispShapedRows(t *testing.T) {
+	row := `[{"id":"pi-wisp-x","title":"m","status":"open","issue_type":"message","created_at":"2026-12-12T00:00:00Z","ephemeral":true}]`
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		full := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(full, "bd list ") && strings.Contains(full, " --id=pi-wisp-x "):
+			return []byte(row), nil
+		case strings.HasPrefix(full, `bd query --json ephemeral=true AND id="pi-wisp-x" `):
+			return []byte(row), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s", full)
+	}
+	s := beads.NewBdStore("/city", runner)
+
+	issues, err := s.List(beads.ListQuery{IDs: []string{"pi-wisp-x"}, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("List TierIssues: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("List TierIssues = %v, want no ephemeral row", fanoutIDs(issues))
+	}
+	both, err := s.List(beads.ListQuery{IDs: []string{"pi-wisp-x"}, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("List TierBoth: %v", err)
+	}
+	if len(both) != 1 || both[0].ID != "pi-wisp-x" || !both[0].Ephemeral {
+		t.Fatalf("List TierBoth = %+v, want one ephemeral pi-wisp-x", both)
+	}
+}
+
+// TestBdStoreListChunksLongIDLists pins that a long IDs list is split into
+// bd list --id values of at most 200 IDs, and that a wisp leg naming more
+// IDs than it fans out to keeps the single ephemeral scan.
+func TestBdStoreListChunksLongIDLists(t *testing.T) {
+	ids := make([]string, 450)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("bd-%03d", i)
+	}
+	fake := &idPushdownBd{t: t, issues: []string{"bd-007", "bd-299", "bd-449", "bd-999"}, ephemeral: []string{"bd-321"}}
+	s := beads.NewBdStore("/city", fake.runner)
+
+	got, err := s.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	gotIDs := fanoutIDs(got)
+	slices.Sort(gotIDs)
+	if want := []string{"bd-007", "bd-299", "bd-321", "bd-449"}; !slices.Equal(gotIDs, want) {
+		t.Fatalf("List ids = %v, want %v", gotIDs, want)
+	}
+	lists := fake.commands("bd list ")
+	if len(lists) != 3 {
+		t.Fatalf("bd list calls = %d, want 3 chunks of at most 200 IDs", len(lists))
+	}
+	for i, wantCount := range []int{200, 200, 50} {
+		var value string
+		for _, arg := range strings.Fields(lists[i]) {
+			if v, ok := strings.CutPrefix(arg, "--id="); ok {
+				value = v
+			}
+		}
+		if n := len(strings.Split(value, ",")); value == "" || n != wantCount {
+			t.Fatalf("bd list chunk %d carries %d IDs, want %d: %q", i, n, wantCount, lists[i])
+		}
+	}
+	queries := fake.commands("bd query ")
+	if want := []string{"bd query --json ephemeral=true --all --limit 0"}; !slices.Equal(queries, want) {
+		t.Fatalf("bd query calls = %q, want %q", queries, want)
+	}
+}
+
+// TestBdStoreListKeepsUnsafeIDsGoSide pins that an ID bd's --id cannot carry
+// exactly (bd splits on commas and trims spaces) leaves the bd list read
+// unpredicated on IDs, so the row is still found and matched Go-side.
+func TestBdStoreListKeepsUnsafeIDsGoSide(t *testing.T) {
+	for _, odd := range []string{"bd-a,bd-b", " bd-a", ""} {
+		t.Run(fmt.Sprintf("%q", odd), func(t *testing.T) {
+			fake := &idPushdownBd{t: t, issues: []string{"bd-x", odd}}
+			s := beads.NewBdStore("/city", fake.runner)
+
+			got, err := s.List(beads.ListQuery{IDs: []string{"bd-x", odd}, IncludeClosed: true})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(got) == 0 {
+				t.Fatalf("List = none, want bd-x")
+			}
+			for _, call := range fake.commands("bd list ") {
+				if strings.Contains(call, "--id") {
+					t.Fatalf("bd list call %q, want no --id for an ID it cannot carry", call)
+				}
+			}
+		})
 	}
 }
 

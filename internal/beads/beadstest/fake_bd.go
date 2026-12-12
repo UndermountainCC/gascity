@@ -247,6 +247,14 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 	if v, ok := lastFlag(flags, "--parent"); ok {
 		query.ParentID = v
 	}
+	if v, ok := lastFlag(flags, "--id"); ok {
+		// bd splits the value on commas and trims each piece.
+		for _, id := range strings.Split(v, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				query.IDs = append(query.IDs, id)
+			}
+		}
+	}
 	for _, kv := range flags["--metadata-field"] {
 		k, v, _ := strings.Cut(kv, "=")
 		if query.Metadata == nil {
