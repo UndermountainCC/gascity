@@ -4070,6 +4070,41 @@ func TestBdStoreListPushesIDsDownBothTiers(t *testing.T) {
 	}
 }
 
+// TestBdStoreListIDsKeepsTierOfWispShapedRows pins the tier contract
+// against what bd 1.3.4 does with --id: when every id looks like a wisp
+// ("-wisp-"), bd list answers from the wisps table too and returns the
+// ephemeral row, which the unpredicated bd list never did. TierIssues still
+// drops it, and TierBoth keeps one copy, the ephemeral one.
+func TestBdStoreListIDsKeepsTierOfWispShapedRows(t *testing.T) {
+	row := `[{"id":"pi-wisp-x","title":"m","status":"open","issue_type":"message","created_at":"2026-12-12T00:00:00Z","ephemeral":true}]`
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		full := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(full, "bd list ") && strings.Contains(full, " --id=pi-wisp-x "):
+			return []byte(row), nil
+		case strings.HasPrefix(full, `bd query --json ephemeral=true AND id="pi-wisp-x" `):
+			return []byte(row), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %s", full)
+	}
+	s := beads.NewBdStore("/city", runner)
+
+	issues, err := s.List(beads.ListQuery{IDs: []string{"pi-wisp-x"}, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("List TierIssues: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("List TierIssues = %v, want no ephemeral row", fanoutIDs(issues))
+	}
+	both, err := s.List(beads.ListQuery{IDs: []string{"pi-wisp-x"}, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("List TierBoth: %v", err)
+	}
+	if len(both) != 1 || both[0].ID != "pi-wisp-x" || !both[0].Ephemeral {
+		t.Fatalf("List TierBoth = %+v, want one ephemeral pi-wisp-x", both)
+	}
+}
+
 // TestBdStoreListChunksLongIDLists pins that a long IDs list is split into
 // bd list --id values of at most 200 IDs, and that a wisp leg naming more
 // IDs than it fans out to keeps the single ephemeral scan.
