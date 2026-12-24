@@ -110,7 +110,7 @@ func (f *orderFake) wantPending(name, key string, want bool) {
 func TestWorkNudgesSendWhenAPauseEndsWithNoNewEvent(t *testing.T) {
 	for name, paused := range pausedReadyAnswers("ga-dep") {
 		t.Run(name, func(t *testing.T) {
-			forEachWorkNudge(t, func(t *testing.T, f *orderFake, w workNudge) {
+			forEachWorkNudge(t, func(_ *testing.T, f *orderFake, w workNudge) {
 				w.arrange(f, "worker-1")
 				f.answer("ready", paused)
 				f.answer("show-ga-dep", beadShow("open"))
@@ -150,7 +150,7 @@ func TestWorkNudgesWaitForTheTargetToBeIdle(t *testing.T) {
 			"pool":           {"gascity/pool", "pool-1", "gascity/pool"},
 		} {
 			t.Run(name+" "+shape, func(t *testing.T) {
-				forEachWorkNudge(t, func(t *testing.T, f *orderFake, w workNudge) {
+				forEachWorkNudge(t, func(_ *testing.T, f *orderFake, w workNudge) {
 					w.arrange(f, names.target)
 					f.answer("ready", readyList("ga-dep"))
 					f.answer("sessions", sessions(session(names.session, names.template, ago[0], ago[1])))
@@ -171,7 +171,7 @@ func TestWorkNudgesWaitForTheTargetToBeIdle(t *testing.T) {
 }
 
 func TestWorkNudgesTreatAnUnreadableLastActiveAsUnknown(t *testing.T) {
-	forEachWorkNudge(t, func(t *testing.T, f *orderFake, w workNudge) {
+	forEachWorkNudge(t, func(_ *testing.T, f *orderFake, w workNudge) {
 		w.arrange(f, "worker-1")
 		f.answer("ready", readyList("ga-dep"))
 		f.answer("sessions", `{"sessions":[{"name":"worker-1","template":"worker-1","last_active":"a while ago"}]}`)
@@ -209,7 +209,7 @@ func TestWorkNudgesKeepPairsWhenTheSessionListFails(t *testing.T) {
 func TestWorkNudgesDropFinishedBeads(t *testing.T) {
 	for _, status := range []string{"closed", "in_progress"} {
 		t.Run(status, func(t *testing.T) {
-			forEachWorkNudge(t, func(t *testing.T, f *orderFake, w workNudge) {
+			forEachWorkNudge(t, func(_ *testing.T, f *orderFake, w workNudge) {
 				w.arrange(f, "worker-1")
 				f.answer("ready", `[]`)
 				f.answer("show-ga-dep", beadShow(status))
