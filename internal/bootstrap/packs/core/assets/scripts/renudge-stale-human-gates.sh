@@ -72,6 +72,8 @@ __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$__SCRIPT_DIR/_bd_trace.sh" "renudge-stale-human-gates"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/order_outcome.sh"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/state_lib.sh"
 
 # jq is a hard dependency: it decodes the gate list and the re-fetched gate
 # record. Without it every re-nudge would be silently skipped. Fail loud.
@@ -150,18 +152,11 @@ if [ -n "$RIGS_JSON" ]; then
 fi
 
 # Load dedup state (object mapping "<gate-id>" -> ISO timestamp of last
-# re-nudge). A missing or corrupt file resets to an empty object.
-STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
-echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
-
-# Atomic write of $STATE to disk: temp file in the same dir, then rename.
-# Called after EVERY successful send (not just once at exit) so a process
+# re-nudge). A missing file, or one that holds no JSON object, reads as {}: an
+# open gate past the threshold is re-nudged, never taken as already handled.
+# It is saved after EVERY successful send (not just once at exit) so a process
 # death mid-sweep loses at most the gate in flight, never the whole ledger.
-write_state() {
-    __write_state_tmp="$(mktemp "$PACK_STATE_DIR/.renudge-stale-human-gates-state.XXXXXX")"
-    printf '%s\n' "$STATE" > "$__write_state_tmp"
-    mv -f "$__write_state_tmp" "$STATE_FILE"
-}
+load_state "$STATE_FILE"
 
 RENUDGED=0
 FAILED=0
@@ -232,8 +227,8 @@ Resolve with: gc bd close $gate_id"
     # Loud-fail: record the re-nudge only on a delivered send, so an
     # undeliverable one surfaces and retries next sweep.
     if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
-        STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW_ISO" '.[$k] = $now')"
-        write_state
+        state_mark "$gate_id" "$NOW_ISO"
+        save_state "$STATE_FILE"
         RENUDGED=$((RENUDGED + 1))
     else
         echo "renudge-stale-human-gates: FAILED to re-notify addressee '$ADDRESSEE' of stale human gate $gate_id (will retry next sweep)" >&2
@@ -293,7 +288,7 @@ read_formula_gates() {
         FORMULA_GATES_ERROR="gc ready --status open failed (exit $rc): $(printf '%s' "$why" | tr '\t\n' '  ')"
         return 1
     fi
-    if ! printf '%s' "$listing" | jq -e 'type == "array"' >/dev/null 2>&1 ||
+    if ! printf '%s' "$listing" | json_is array ||
         ! FORMULA_GATES="$(printf '%s' "$listing" | jq -r '.[]
             | select(.issue_type == "gate")
             | "\(.id)\t\((.created_at // "") | sub("\\.[0-9]+"; ""))"' 2>/dev/null)"; then
@@ -316,10 +311,9 @@ FORMULA
 
 # Prune entries older than RETENTION so the state file stays bounded.
 RETENTION_S="$(duration_to_seconds "$RETENTION")"
-STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
-    'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
+state_prune "$RETENTION_S"
 
-write_state
+save_state "$STATE_FILE"
 order_outcome_write
 
 if [ "$RENUDGED" -gt 0 ]; then

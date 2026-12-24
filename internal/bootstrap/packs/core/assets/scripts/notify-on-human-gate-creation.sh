@@ -55,6 +55,8 @@ set -euo pipefail
 __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "notify-on-human-gate-creation"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/state_lib.sh"
 
 # jq is a hard dependency: it decodes the event stream and the gate bead
 # record. Without it every notification would be silently skipped. Fail loud.
@@ -123,7 +125,16 @@ set_rig_args() {
 # Pull recent bead.created events. Best-effort: a read failure (API down)
 # must not crash the controller's order loop.
 EVENTS="$(gc events --type bead.created --since "$LOOKBACK" 2>/dev/null)" || exit 0
-[ -n "$EVENTS" ] || exit 0
+# A state file that holds no JSON object reads as {}. No gate is taken as
+# already notified: an open gate has to reach a human.
+load_state "$STATE_FILE"
+heal_state() {
+    [ -z "$STATE_DAMAGED" ] || save_state "$STATE_FILE"
+}
+if [ -z "$EVENTS" ]; then
+    heal_state
+    exit 0
+fi
 
 # Reduce to the unique bead ids whose issue_type is `gate`. Non-gate creations
 # (the overwhelming majority) are dropped here, before any per-bead re-fetch.
@@ -137,12 +148,10 @@ GATE_IDS="$(printf '%s\n' "$EVENTS" \
              | select($b.issue_type == "gate")
              | $b.id // empty' 2>/dev/null \
     | sort -u)" || GATE_IDS=""
-[ -n "$GATE_IDS" ] || exit 0
-
-# Load dedup state (object mapping "<gate-id>" -> ISO timestamp). A missing or
-# corrupt file resets to an empty object rather than failing.
-STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
-echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
+if [ -z "$GATE_IDS" ]; then
+    heal_state
+    exit 0
+fi
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NOTIFIED=0
@@ -152,8 +161,8 @@ while IFS= read -r gate_id; do
 
     # Already notified? Refresh last-seen so this entry is not pruned and
     # re-notified while the creation event is still inside the lookback window.
-    if echo "$STATE" | jq -e --arg k "$gate_id" 'has($k)' >/dev/null 2>&1; then
-        STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW" '.[$k] = $now')"
+    if state_has "$gate_id"; then
+        state_mark "$gate_id" "$NOW"
         continue
     fi
 
@@ -206,7 +215,7 @@ Resolve with: gc bd close $gate_id"
     # Loud-fail: on an undeliverable send, surface it and do NOT record the
     # gate as notified, so the next sweep retries.
     if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
-        STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW" '.[$k] = $now')"
+        state_mark "$gate_id" "$NOW"
         NOTIFIED=$((NOTIFIED + 1))
     else
         echo "notify-on-human-gate-creation: FAILED to notify addressee '$ADDRESSEE' of human gate $gate_id (will retry next sweep)" >&2
@@ -218,13 +227,8 @@ EOF
 
 # Prune entries older than RETENTION so the state file stays bounded.
 RETENTION_S="$(duration_to_seconds "$RETENTION")"
-STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
-    'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
-
-# Atomic write: temp file in the same dir, then rename.
-TMP="$(mktemp "$PACK_STATE_DIR/.notify-on-human-gate-creation-state.XXXXXX")"
-printf '%s\n' "$STATE" > "$TMP"
-mv -f "$TMP" "$STATE_FILE"
+state_prune "$RETENTION_S"
+save_state "$STATE_FILE"
 
 if [ "$NOTIFIED" -gt 0 ]; then
     echo "notify-on-human-gate-creation: notified $NOTIFIED human gate addressee(s)"

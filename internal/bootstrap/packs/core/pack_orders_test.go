@@ -126,14 +126,23 @@ func TestCascadeNudgeRoutesCrossRig(t *testing.T) {
 // members by template before nudging — a naive `gc session nudge "$routed_to"`
 // silently no-ops for exactly the warm-idle pool workers this order targets.
 func TestNudgeOnRouteResolvesPoolMembers(t *testing.T) {
-	data, err := fs.ReadFile(PackFS, "assets/scripts/nudge-on-route.sh")
-	if err != nil {
-		t.Fatalf("reading nudge-on-route.sh: %v", err)
+	read := func(path string) string {
+		data, err := fs.ReadFile(PackFS, path)
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		return string(data)
 	}
-	body := string(data)
-	for _, want := range []string{"gc session list", "--template"} {
-		if !strings.Contains(body, want) {
+	script := read("assets/scripts/nudge-on-route.sh")
+	for _, want := range []string{"work_nudge.sh", "nudge_routed_target"} {
+		if !strings.Contains(script, want) {
 			t.Errorf("nudge-on-route.sh must resolve pool members; missing %q", want)
+		}
+	}
+	lib := read("assets/scripts/work_nudge.sh")
+	for _, want := range []string{"gc session list", "--template"} {
+		if !strings.Contains(lib, want) {
+			t.Errorf("work_nudge.sh must resolve pool members; missing %q", want)
 		}
 	}
 }

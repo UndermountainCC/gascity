@@ -7,14 +7,17 @@
 #
 # This order subscribes to bead.closed events. For each closed bead it
 # resolves the dependents linked by a `blocks` dependency and nudges every
-# open or deferred dependent that no blocker still holds once this one has
-# closed (see still_held): at the assignee when one holds the bead, else at
-# its gc.routed_to target (the graph.v2 claim shape leaves the assignee empty
-# until a session claims the step). A routed target may be a pool base, which
-# nudge_routed_target resolves to its active members. Idempotent: a given
-# (blocker, dependent) pair is nudged at most once. Dedup state lives in
+# dependent that no blocker still holds once this one has closed (see
+# still_held) and that is claimable (see work_nudge.sh: a deferred, blocked or
+# held bead is left alone, and unrecorded): at the assignee when one holds the
+# bead, else at its gc.routed_to target (the graph.v2 claim shape leaves the
+# assignee empty until a session claims the step). A routed target may be a
+# pool base, whose idle members are nudged. Idempotent: a given (blocker,
+# dependent) pair is nudged at most once. Dedup state lives in
 # $GC_PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json, so it is
-# both city- and pack-scoped — multi-city installs never cross-pollinate.
+# both city- and pack-scoped — multi-city installs never cross-pollinate. A
+# state file that exists but holds no JSON object has lost that record: the
+# run that finds it records the pairs it sees without nudging them.
 #
 # Event contract note: the close transition emits `bead.closed`, not
 # `bead.updated` (a closed bead only emits bead.updated on a later
@@ -35,6 +38,12 @@ set -euo pipefail
 __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "cascade-nudge-on-blocker-close"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/order_outcome.sh"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/state_lib.sh"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/work_nudge.sh"
 
 # jq is a hard dependency: it decodes the event stream and the dependency
 # records. Without it every cascade would be silently skipped. Fail loud.
@@ -54,16 +63,6 @@ RETENTION="${GC_CASCADE_NUDGE_RETENTION:-1h}"
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
 STATE_FILE="$PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json"
 mkdir -p "$PACK_STATE_DIR"
-
-# Convert a simple Go-style duration (Ns/Nm/Nh) to whole seconds.
-duration_to_seconds() {
-    case "$1" in
-        *h) echo $(( ${1%h} * 3600 )) ;;
-        *m) echo $(( ${1%m} * 60 )) ;;
-        *s) echo "${1%s}" ;;
-        *)  echo "$1" ;;
-    esac
-}
 
 # Build a prefix->rig lookup once. `gc rig list` is queried per bead via
 # prefix_rig below (no associative arrays, for bash 3.2 portability).
@@ -98,37 +97,6 @@ set_rig_args() {
         | jq -e --arg r "$_rig" '(.rigs // [])[] | select(.name == $r and .suspended == true)' >/dev/null 2>&1; then
         RIG_SUSPENDED=1
     fi
-}
-
-# Nudge the session(s) named by a routed_to target. A multi-session pool
-# routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
-# which is the members' `template`, not a session name — `gc session nudge`
-# resolves a single session and cannot target a pool base. So enumerate the
-# pool's active members by template and nudge each; a target with no members
-# (a single-session agent, or an explicit slot name) is nudged directly.
-# Returns 0 if at least one nudge succeeded, non-zero otherwise. Mirrors
-# nudge_routed_target in nudge-on-route.sh with a per-call message. No --rig:
-# gc.routed_to is city-qualified and may name a rig other than the dependent
-# bead's, and the proven helper lists and nudges in default scope.
-nudge_routed_target() {
-    local target="$1"
-    local message="$2"
-    local members any member
-    members="$(gc session list --json --state active --template "$target" 2>/dev/null \
-        | jq -r '(.sessions // [])[] | .name // .id' 2>/dev/null)" || members=""
-    if [ -n "$members" ]; then
-        any=1
-        while IFS= read -r member; do
-            [ -n "$member" ] || continue
-            if gc session nudge "$member" "$message" >/dev/null 2>&1; then
-                any=0
-            fi
-        done <<MEMBERS
-$members
-MEMBERS
-        return "$any"
-    fi
-    gc session nudge "$target" "$message" >/dev/null 2>&1
 }
 
 # still_held reports what still holds dependent $1 once $2, the blocker whose
@@ -173,15 +141,18 @@ still_held() {
 # Pull recent bead.closed events. Best-effort: a read failure must not
 # crash the controller's order loop.
 EVENTS="$(gc events --type bead.closed --since "$LOOKBACK" 2>/dev/null)" || exit 0
-[ -n "$EVENTS" ] || exit 0
 
 BLOCKERS="$(printf '%s\n' "$EVENTS" \
     | jq -r '.payload.bead.id // empty' 2>/dev/null | sort -u)" || BLOCKERS=""
-[ -n "$BLOCKERS" ] || exit 0
 
 # Load dedup state (object mapping "<blocker>|<dependent>" -> ISO timestamp).
-STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
-echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
+load_state "$STATE_FILE"
+if [ -z "$BLOCKERS" ]; then
+    # No close in the lookback, so there is no history to record: write the
+    # empty object and act on the next close.
+    [ -z "$STATE_DAMAGED" ] || save_state "$STATE_FILE"
+    exit 0
+fi
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
@@ -216,8 +187,8 @@ while IFS= read -r blocker; do
     while IFS="$(printf '\t')" read -r dep_id dep_kind target; do
         if [ -z "$dep_id" ] || [ -z "$dep_kind" ] || [ -z "$target" ]; then continue; fi
         key="$blocker|$dep_id"
-        if echo "$STATE" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1; then
-            STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+        if state_has "$key"; then
+            state_mark "$key" "$NOW"
             continue
         fi
         set_rig_args "$dep_id"
@@ -231,23 +202,31 @@ while IFS= read -r blocker; do
         # (blocker, dependent) pair, and nudges.
         case "$(still_held "$dep_id" "$blocker")" in
             other)
-                STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+                state_mark "$key" "$NOW"
                 continue
                 ;;
             # Left unrecorded, so each later run in the lookback reads its
             # blockers again: one dep list per such dependent per run.
             self) continue ;;
         esac
+        # Neither a paused dependent nor one whose claimability is unknown is
+        # recorded, so a later run in the lookback can still nudge it.
+        read_claimable || continue
+        is_claimable "$dep_id" || continue
+        if [ -n "$STATE_DAMAGED" ]; then
+            state_mark "$key" "$NOW"
+            continue
+        fi
         if [ "$dep_kind" = "assignee" ]; then
             msg="blocker $blocker closed — your dependent $dep_id may be unblocked"
             if gc session nudge ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} "$target" "$msg" >/dev/null 2>&1; then
-                STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+                state_mark "$key" "$NOW"
                 NUDGED=$((NUDGED + 1))
             fi
         else
             msg="blocker $blocker closed — routed dependent $dep_id may be ready to claim"
             if nudge_routed_target "$target" "$msg"; then
-                STATE="$(echo "$STATE" | jq --arg k "$key" --arg now "$NOW" '.[$k] = $now')"
+                state_mark "$key" "$NOW"
                 NUDGED=$((NUDGED + 1))
             fi
         fi
@@ -258,15 +237,17 @@ done <<EOF
 $BLOCKERS
 EOF
 
-# Prune entries older than RETENTION so the state file stays bounded.
-RETENTION_S="$(duration_to_seconds "$RETENTION")"
-STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
-    'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
+if [ -n "$CLAIMABLE_ERROR" ]; then
+    echo "cascade-nudge-on-blocker-close: $CLAIMABLE_ERROR; unrecorded dependents are retried within the lookback" >&2
+    order_outcome_set skipped "$CLAIMABLE_ERROR"
+    order_outcome_write
+    # A damaged file stays damaged until a run can record what it sees.
+    [ -z "$STATE_DAMAGED" ] || exit 0
+fi
 
-# Atomic write: temp file in the same dir, then rename.
-TMP="$(mktemp "$PACK_STATE_DIR/.cascade-nudge-on-blocker-close-state.XXXXXX")"
-printf '%s\n' "$STATE" > "$TMP"
-mv -f "$TMP" "$STATE_FILE"
+# Prune entries older than RETENTION so the state file stays bounded.
+state_prune "$(duration_to_seconds "$RETENTION")"
+save_state "$STATE_FILE"
 
 if [ "$NUDGED" -gt 0 ]; then
     echo "cascade-nudge-on-blocker-close: nudged $NUDGED dependent(s)"

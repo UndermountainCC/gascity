@@ -133,6 +133,29 @@ type cascadeFake struct {
 	members  map[string][]string
 	rigJSON  string
 	failDir  string
+	// readyJSON is what gc ready answers; empty lists the open rows of
+	// depJSON.
+	readyJSON string
+}
+
+// openRows returns the open rows of a dep list answer, as gc ready would list
+// those beads.
+func openRows(depJSON string) string {
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(depJSON), &rows); err != nil {
+		return "[]"
+	}
+	open := []map[string]any{}
+	for _, row := range rows {
+		if row["status"] == "open" {
+			open = append(open, map[string]any{"id": row["id"], "status": "open"})
+		}
+	}
+	out, err := json.Marshal(open)
+	if err != nil {
+		return "[]"
+	}
+	return string(out)
 }
 
 // body renders the fake into the shell fragment fakeGCBin runs after logging
@@ -142,6 +165,11 @@ func (f cascadeFake) body() string {
 	var b strings.Builder
 	b.WriteString("case \"$1\" in\n")
 	b.WriteString("events) cat '" + f.eventsPath + "' ;;\n")
+	ready := f.readyJSON
+	if ready == "" {
+		ready = openRows(f.depJSON)
+	}
+	b.WriteString("ready) printf '%s\\n' '" + ready + "' ;;\n")
 	down := f.downJSON
 	if down == "" {
 		down = "[]"
@@ -590,6 +618,7 @@ func cascadeNudgeOnce(t *testing.T, down string) (int, string) {
 	}
 	binDir, logPath := fakeGCBin(t, `case "$1" in
 events) cat '`+eventsPath+`' ;;
+ready) printf '%s\n' '[{"id":"ga-dep","status":"open"}]' ;;
 bd) case "$*" in
     *direction=down*) `+down+` ;;
     *) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
@@ -686,6 +715,7 @@ func TestCascadeNudgeRecordsAStillBlockedPair(t *testing.T) {
 	}
 	binDir, logPath := fakeGCBin(t, `case "$1" in
 events) cat '`+eventsPath+`' ;;
+ready) printf '%s\n' '[{"id":"ga-dep","status":"open"}]' ;;
 bd) case "$*" in
     *direction=down*) printf '%s\n' '[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"open"}]' ;;
     *) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
@@ -734,6 +764,7 @@ func cascadeNudgeRuns(t *testing.T, runs []cascadeRun) string {
 	downPath := filepath.Join(dir, "down.json")
 	binDir, logPath := fakeGCBin(t, `case "$1" in
 events) cat '`+eventsPath+`' ;;
+ready) printf '%s\n' '[{"id":"ga-dep","status":"open"}]' ;;
 bd) case "$*" in
     *direction=down*) cat '`+downPath+`' ;;
     *) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
