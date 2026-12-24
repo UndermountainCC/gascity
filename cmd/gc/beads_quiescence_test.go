@@ -324,7 +324,7 @@ func TestCoreMaintenanceScriptsSkipSuspendedRigs(t *testing.T) {
 		filepath.Join(core, "scope_bd.sh"),
 		filepath.Join(core, "orphan-sweep.sh"),
 		filepath.Join(core, "renudge-stale-human-gates.sh"),
-		filepath.Join(core, "cascade-nudge-on-blocker-close.sh"),
+		filepath.Join(core, "work_nudge.sh"), // rig lookup of the work-nudge orders
 		filepath.Join(core, "notify-on-human-gate-creation.sh"),
 		filepath.Join(core, "cross-rig-deps.sh"),
 		filepath.Join(dolt, "mol-dog-backup.sh"),

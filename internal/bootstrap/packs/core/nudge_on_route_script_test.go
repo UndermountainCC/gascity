@@ -27,6 +27,9 @@ var nudgeOnRouteEnvKeys = map[string]struct{}{
 	"GC_NUDGE_ON_ROUTE_MESSAGE":   {},
 }
 
+// nudgeOnRouteReady lists every routed bead these tests expect to be claimable.
+var nudgeOnRouteReady = readyList("ga-routed", "ga-new", "ga-old", "ga-r")
+
 // TestNudgeOnRouteMatchesEveryBeadUpdatedShape pins the order against both
 // wire shapes a bead.updated payload takes. `gc events` serves the typed API
 // envelope, whose payload is {"bead":{...}} (the registered BeadEventPayload
@@ -71,7 +74,7 @@ func TestNudgeOnRouteMatchesEveryBeadUpdatedShape(t *testing.T) {
 			if err := os.WriteFile(eventsPath, []byte(strings.Join(tc.events, "\n")+"\n"), 0o644); err != nil {
 				t.Fatalf("write events: %v", err)
 			}
-			binDir, logPath := fakeGCBin(t, cascadeFake{eventsPath: eventsPath, failDir: dir}.body())
+			binDir, logPath := fakeGCBin(t, cascadeFake{eventsPath: eventsPath, failDir: dir, readyJSON: nudgeOnRouteReady}.body())
 			stateDir := filepath.Join(dir, "state")
 
 			out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
@@ -107,7 +110,7 @@ func TestNudgeOnRouteIgnoresUnroutedBeads(t *testing.T) {
 	if err := os.WriteFile(eventsPath, []byte(events), 0o644); err != nil {
 		t.Fatalf("write events: %v", err)
 	}
-	binDir, logPath := fakeGCBin(t, cascadeFake{eventsPath: eventsPath, failDir: dir}.body())
+	binDir, logPath := fakeGCBin(t, cascadeFake{eventsPath: eventsPath, failDir: dir, readyJSON: nudgeOnRouteReady}.body())
 
 	out, err := runPackScript(t, nudgeOnRouteScriptPath, binDir, nudgeOnRouteEnvKeys,
 		[]string{"GC_PACK_STATE_DIR=" + filepath.Join(dir, "state")})
@@ -147,7 +150,7 @@ func TestNudgeOnRouteSeqCutAndCreatedEvents(t *testing.T) {
 				t.Fatalf("seed seq: %v", err)
 			}
 		}
-		binDir, logPath = fakeGCBin(t, cascadeFake{eventsPath: eventsPath, failDir: dir}.body())
+		binDir, logPath = fakeGCBin(t, cascadeFake{eventsPath: eventsPath, failDir: dir, readyJSON: nudgeOnRouteReady}.body())
 		return binDir, logPath, stateDir
 	}
 	run := func(t *testing.T, binDir, stateDir string) {

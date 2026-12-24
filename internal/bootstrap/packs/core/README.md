@@ -41,15 +41,16 @@ cycle. This order ships that workaround.
 
 **Event contract.** Triggers on `bead.updated`. For each event whose bead
 carries a non-empty `metadata.gc.routed_to`, nudges that target with
-`check for assigned work`.
+`check for assigned work` once the bead is claimable and the target idle (see
+[Which work is announced, and to whom](#which-work-is-announced-and-to-whom)).
 
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a
 pool-routed bead's `routed_to` is the members' `template`, not a name
 `gc session nudge` can resolve. The script handles both: it enumerates the
-pool's active members via `gc session list --template <routed_to>` and nudges
-each, falling back to a direct `gc session nudge <routed_to>` when the target
-has no members (a single-session agent or an explicit slot). Without this,
+pool's members from the `template` column of `gc session list` and nudges each
+idle one. A target with no members (a single-session agent or an explicit slot)
+is nudged directly, when it is idle or has no active session. Without this,
 nudges to a pool base silently no-op — defeating the warm-idle pool wake this
 order exists to provide.
 
@@ -67,8 +68,9 @@ older than the retention window are pruned on each run.
 
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
-| `GC_NUDGE_ON_ROUTE_LOOKBACK` | `2m` | Event lookback window |
-| `GC_NUDGE_ON_ROUTE_RETENTION` | `1h` | Dedup-entry retention (Ns/Nm/Nh) |
+| `GC_NUDGE_ON_ROUTE_WINDOW` | `1h` | Upper bound on the events one run reads |
+| `GC_NUDGE_ON_ROUTE_RETENTION` | `2h` | Dedup-entry retention (Ns/Nm/Nh) |
+| `GC_NUDGE_ON_ROUTE_PENDING_RETENTION` | `24h` | How long an unsent pair waits (Ns/Nm/Nh) |
 | `GC_NUDGE_ON_ROUTE_MESSAGE` | `check for assigned work` | Nudge text |
 
 ## `cascade-nudge-on-blocker-close`
@@ -91,8 +93,9 @@ absorbs. For each closed bead it resolves dependents via:
 gc bd dep list <blocker> --direction=up --type=blocks --json
 ```
 
-and nudges every dependent whose status is `open` or `deferred` — at its
-`assignee` when one holds the bead:
+and nudges every dependent, once it is claimable and its session idle (see
+[Which work is announced, and to whom](#which-work-is-announced-and-to-whom))
+— at its `assignee` when one holds the bead:
 
 ```
 gc session nudge <assignee> "blocker <blocker> closed — your dependent <dep> may be unblocked"
@@ -108,11 +111,9 @@ gc session nudge <member> "blocker <blocker> closed — routed dependent <dep> m
 
 `routed_to` may be a pool base: sling collapses a multi-session slot to the
 pool base (`NormalizePoolRouteTarget`), which is the members' `template`,
-not a name `gc session nudge` can resolve. The order enumerates the pool's
-active members via `gc session list --template <routed_to>` and nudges each,
-falling back to a direct `gc session nudge <routed_to>` when the target has
-no members (a single-session agent or an explicit slot) — the same
-resolution `nudge-on-route` applies at route time. A dependent with both an
+not a name `gc session nudge` can resolve. The order resolves it as
+`nudge-on-route` does at route time: each idle member of the pool, else the
+target itself. A dependent with both an
 assignee and a route is nudged at its assignee only: a claimed bead belongs
 to its session.
 
@@ -137,7 +138,7 @@ a nudged one, so later runs in the lookback do not read its blockers again;
 the close of the dependent's last blocker is a pair of its own, and nudges. A
 row the read cannot judge (an external row, for a blocker outside the
 dependent's store, or a row with no status) holds nothing, and a blocker read
-that fails proves nothing: the nudge goes out.
+that fails proves nothing: it holds no pair back.
 
 **Cross-rig.** A `prefix -> rig` lookup built from `gc rig list` scopes the
 dependency lookup and the assignee nudge to the rig that owns each bead, so
@@ -158,6 +159,63 @@ Entries older than the retention window are pruned on each run.
 | -------- | ------- | ------- |
 | `GC_CASCADE_NUDGE_LOOKBACK` | `5m` | Event lookback window |
 | `GC_CASCADE_NUDGE_RETENTION` | `1h` | Dedup-entry retention (Ns/Nm/Nh) |
+| `GC_CASCADE_NUDGE_PENDING_RETENTION` | `24h` | How long an unsent pair waits (Ns/Nm/Nh) |
+
+## Which work is announced, and to whom
+
+Both work nudges above follow `assets/scripts/work_nudge.sh`.
+
+**Paused and blocked beads are left alone.** A bead is announced only when
+`gc ready` lists it (so it is not deferred, not waiting on a future
+`defer_until`, and has no open blocker), it carries none of the hold labels,
+and its `hold.until` metadata is absent, empty or past. `hold.until` is a UTC
+timestamp (`2006-01-02T15:04:05Z`); any other value holds the bead, and is
+logged once. A `gc ready` read that fails sends nothing and declares the run
+skipped.
+
+**Only idle sessions are woken.** A session is skipped while it has been active
+recently or had a nudge delivered recently, and while it reports no activity
+time (which is what a session list read without the controller looks like). The
+controller's idle-claim nudge does not record a delivery time, so only the
+recent-activity test keeps these orders from waking a session it has just
+woken. A target with no active session is nudged directly. A run wakes each
+session at most once. A `gc session list` that fails sends nothing and declares
+it.
+
+**An unsent pair waits.** A pair that is paused, has no idle session, or could
+not be delivered is kept in `nudge-on-route-pending.json` or
+`cascade-nudge-on-blocker-close-pending.json`, beside the dedup state, and
+retested by every later run of its order, with or without a new event for the
+bead. Both orders are event triggered, so the retest happens when the order's
+event next fires. A pair already waiting stays while its bead's rig is
+suspended; the cascade order queues no new pair for a suspended rig. A pair
+leaves the list when it is sent, when its bead is closed, claimed or routed
+elsewhere, after the pending retention, or when the list outgrows its cap (the
+oldest go first). Dropping a pair that was never sent is logged and declared in
+the run's outcome.
+
+Each run reads the event log, `gc ready`, `gc session list` and `gc rig list`
+at most once each, plus at most `GC_WORK_NUDGE_STATUS_CHECKS` `gc bd show`
+reads to find waiting beads that have finished. The cascade order also reads
+the dependency list of each closed bead and of each new dependent. A delivered
+pair costs one `gc session nudge` per session it wakes.
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `GC_WORK_NUDGE_HOLD_LABELS` | `hold:mayor,hold:external,awaiting-owner` | Labels that pause a bead |
+| `GC_WORK_NUDGE_IDLE_AFTER` | `90s` | Quiet time before a session counts as idle |
+| `GC_WORK_NUDGE_COOLDOWN` | `3m` | Time after a delivered nudge before the next |
+| `GC_WORK_NUDGE_PENDING_MAX` | `100` | Waiting pairs kept per order |
+| `GC_WORK_NUDGE_STATUS_CHECKS` | `10` | Waiting beads read per run |
+
+Human-gate notices use neither rule: a gate asks for the decision that would
+lift a hold.
+
+**Damaged dedup state.** A state file that exists but does not hold one JSON
+object reads as `{}`. The work nudges cannot tell what they had already sent,
+so the run that finds it records the pairs it sees without nudging them
+(`nudge-on-route` only when it also has no seq mark to cut history). The
+human-gate orders send: an open gate must reach a human.
 
 ## `notify-on-claims-stalled` and `notify-on-claims-resumed`
 

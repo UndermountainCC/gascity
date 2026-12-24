@@ -22,6 +22,8 @@ set -euo pipefail
 __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "spawn-storm-detect"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/state_lib.sh"
 
 CITY="${GC_CITY:-.}"
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
@@ -44,21 +46,6 @@ fi
 # script still reads; the timestamps live beside it.
 SEEN_FILE="$(dirname "$LEDGER")/spawn-storm-seen.json"
 mkdir -p "$(dirname "$LEDGER")"
-
-# save_json FILE JSON writes JSON to FILE through a temp file and a rename, so
-# a sweep killed mid-write leaves the previous copy, not a truncated file that
-# every later sweep fails to parse.
-save_json() {
-    local tmp
-    tmp=$(mktemp "$1.XXXXXX")
-    printf '%s\n' "$2" > "$tmp"
-    mv -f "$tmp" "$1"
-}
-
-# Initialize ledger if missing.
-if [ ! -f "$LEDGER" ]; then
-    echo '{}' > "$LEDGER"
-fi
 
 # Step 1: Read the pool, the beads a worker can claim. A recovery resets a
 # bead to open and unassigned, which puts it back there.
@@ -83,18 +70,19 @@ if [ "$READ_RC" -ne 0 ]; then
     echo "spawn-storm-detect: gc ready --unassigned failed (exit $READ_RC): ${WHY//$'\n'/ }" >&2
     exit 1
 fi
-if ! jq -e 'type == "array"' <<<"$OPEN_BEADS" >/dev/null 2>&1; then
+if ! json_is array <<<"$OPEN_BEADS"; then
     echo "spawn-storm-detect: gc ready --unassigned did not answer a JSON array: ${OPEN_BEADS:0:200}" >&2
     exit 1
 fi
 
 # Step 2: Load the ledger, and the updated_at each bead had when a sweep last
 # found it in the pool.
-COUNTS=$(cat "$LEDGER")
-SEEN='{}'
-if [ -f "$SEEN_FILE" ]; then
-    SEEN=$(cat "$SEEN_FILE")
-fi
+# Either file, when it holds no JSON object, reads as {}.
+load_state "$LEDGER"
+[ -z "$STATE_DAMAGED" ] || echo "spawn-storm-detect: $LEDGER holds no JSON object; counting starts over" >&2
+COUNTS="$STATE"
+load_state "$SEEN_FILE"
+SEEN="$STATE"
 
 # Step 3: Count the beads that came back to the pool with rejection metadata
 # (returned for rework, or recovered by a work-health patrol) since the last
@@ -189,7 +177,7 @@ if [ "$TRACKED_IDS" != "[]" ]; then
         echo "spawn-storm-detect: gc rig list --json failed (exit $RIGS_RC), so the ledger was not pruned: ${WHY//$'\n'/ }" >&2
         UNPRUNED=1
         UNREAD_IDS="$TRACKED_IDS"
-    elif ! jq -e '(.rigs | type) == "array" and all(.rigs[]; (.prefix | type) == "string")' <<<"$RIGS" >/dev/null 2>&1; then
+    elif [ "$(jq -rs 'length == 1 and (.[0].rigs | type) == "array" and all(.[0].rigs[]; (.prefix | type) == "string")' <<<"$RIGS" 2>/dev/null)" != "true" ]; then
         echo "spawn-storm-detect: gc rig list --json did not answer a rig list, so the ledger was not pruned: ${RIGS:0:200}" >&2
         UNPRUNED=1
         UNREAD_IDS="$TRACKED_IDS"
@@ -233,8 +221,10 @@ SEEN_NEXT=$(printf '%s\n%s\n%s\n%s\n' "$COUNTS" "$RESET" "$UNREAD_IDS" "$SEEN_NE
     | input
     | with_entries(select(.key as $id
         | ($counts | has($id)) and (.value != "" or ($reset | has($id)) or any($unread[]; . == $id))))')
-save_json "$LEDGER" "$COUNTS"
-save_json "$SEEN_FILE" "$SEEN_NEXT"
+STATE="$COUNTS"
+save_state "$LEDGER"
+STATE="$SEEN_NEXT"
+save_state "$SEEN_FILE"
 
 if [ "$STORMS" -gt 0 ]; then
     echo "spawn-storm-detect: found $STORMS beads exceeding reset threshold"

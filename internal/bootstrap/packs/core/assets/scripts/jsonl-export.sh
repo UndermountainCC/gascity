@@ -222,9 +222,10 @@ normalize_pending_spike_alert_state() {
 read_state_object() {
     local path="$1"
 
-    jq -c '
-        if type == "object" then
-            .
+    # -s, so that a blank file is an error rather than no output and exit 0.
+    jq -cs '
+        if length == 1 and (.[0] | type) == "object" then
+            .[0]
         else
             error("state root must be a JSON object")
         end

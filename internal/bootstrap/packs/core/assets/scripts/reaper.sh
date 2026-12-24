@@ -441,7 +441,9 @@ get_sql_rows() {
 # names no op here, as for bd. The doctor reads the setting the same way
 # (cmd/gc/reaper_op_rows.go).
 retained_types_name_op() {
-    jq -e --arg type "$OP_ROW_TYPE" '
+    # The answer is compared, not jq -e's exit status: jq 1.6 exits 0 on empty
+    # input, which would read as "names op" and let the rows be deleted.
+    [ "$(jq -r --arg type "$OP_ROW_TYPE" '
         def trimmed: sub("^\\s+"; "") | sub("\\s+$"; "");
         (.value // "" | trimmed) as $value
         | (if $value | startswith("[") then $value | try fromjson catch null else null end) as $list
@@ -450,7 +452,7 @@ retained_types_name_op() {
           else $value | split(",")
           end
         | any(.[]; trimmed == $type)
-    ' >/dev/null 2>&1
+    ' 2>/dev/null)" = "true" ]
 }
 
 # op_rows_guard VERB reports whether VERB (purge or prune) may delete closed

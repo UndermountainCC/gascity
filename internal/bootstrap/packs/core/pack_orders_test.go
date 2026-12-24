@@ -114,8 +114,15 @@ func TestCascadeNudgeRoutesCrossRig(t *testing.T) {
 	if strings.Contains(body, "$(bd dep list") {
 		t.Error("cascade-nudge script must not run bare `bd dep list` (--rig is a gc flag, not a bd flag)")
 	}
-	if !strings.Contains(body, ".hq != true") {
-		t.Error("cascade-nudge script must exclude the HQ entry from the prefix->rig lookup; missing `.hq != true`")
+	lib, err := fs.ReadFile(PackFS, "assets/scripts/work_nudge.sh")
+	if err != nil {
+		t.Fatalf("reading work_nudge.sh: %v", err)
+	}
+	if !strings.Contains(body, "set_rig_args") {
+		t.Error("cascade-nudge script must resolve each bead's rig with set_rig_args; missing")
+	}
+	if !strings.Contains(string(lib), ".hq != true") {
+		t.Error("set_rig_args must exclude the HQ entry from the prefix->rig lookup; missing `.hq != true`")
 	}
 }
 
@@ -126,14 +133,23 @@ func TestCascadeNudgeRoutesCrossRig(t *testing.T) {
 // members by template before nudging — a naive `gc session nudge "$routed_to"`
 // silently no-ops for exactly the warm-idle pool workers this order targets.
 func TestNudgeOnRouteResolvesPoolMembers(t *testing.T) {
-	data, err := fs.ReadFile(PackFS, "assets/scripts/nudge-on-route.sh")
-	if err != nil {
-		t.Fatalf("reading nudge-on-route.sh: %v", err)
+	read := func(path string) string {
+		data, err := fs.ReadFile(PackFS, path)
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		return string(data)
 	}
-	body := string(data)
-	for _, want := range []string{"gc session list", "--template"} {
-		if !strings.Contains(body, want) {
+	script := read("assets/scripts/nudge-on-route.sh")
+	for _, want := range []string{"work_nudge.sh", "pending_add", "pending_process"} {
+		if !strings.Contains(script, want) {
 			t.Errorf("nudge-on-route.sh must resolve pool members; missing %q", want)
+		}
+	}
+	lib := read("assets/scripts/work_nudge.sh")
+	for _, want := range []string{"gc session list", ".template"} {
+		if !strings.Contains(lib, want) {
+			t.Errorf("work_nudge.sh must resolve pool members; missing %q", want)
 		}
 	}
 }

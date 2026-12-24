@@ -111,7 +111,7 @@ read_federated_claims() {
         return 1
     }
     gc ready --status in_progress --json >"$out" 2>"$err_tmp" || rc=$?
-    if [ "$rc" -eq 0 ] && jq -e 'type == "array"' "$out" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ] && [ "$(jq -rs 'length == 1 and (.[0] | type) == "array"' "$out" 2>/dev/null)" = "true" ]; then
         rm -f "$err_tmp"
         return 0
     fi
