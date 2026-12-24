@@ -134,13 +134,13 @@ func TestNudgeOnRouteResolvesPoolMembers(t *testing.T) {
 		return string(data)
 	}
 	script := read("assets/scripts/nudge-on-route.sh")
-	for _, want := range []string{"work_nudge.sh", "nudge_routed_target"} {
+	for _, want := range []string{"work_nudge.sh", "pending_add", "pending_process"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("nudge-on-route.sh must resolve pool members; missing %q", want)
 		}
 	}
 	lib := read("assets/scripts/work_nudge.sh")
-	for _, want := range []string{"gc session list", "--template"} {
+	for _, want := range []string{"gc session list", ".template"} {
 		if !strings.Contains(lib, want) {
 			t.Errorf("work_nudge.sh must resolve pool members; missing %q", want)
 		}

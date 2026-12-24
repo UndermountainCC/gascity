@@ -121,7 +121,7 @@ func TestCascadeNudgeAbsorbsDuplicateCloseEvents(t *testing.T) {
 // cascadeFake describes the fake `gc` the routed-dependent tests need: the
 // JSON array `gc bd dep list` answers with (the blocker's dependents, and
 // each dependent's own blockers), the active members
-// `gc session list` reports per --template, what `gc rig list` answers, and
+// `gc session list` reports by template, what `gc rig list` answers, and
 // a dir whose marker files make a `gc session nudge <target>` exit 1.
 type cascadeFake struct {
 	eventsPath string
@@ -159,8 +159,8 @@ func openRows(depJSON string) string {
 }
 
 // body renders the fake into the shell fragment fakeGCBin runs after logging
-// its argv. Session-list answers only a matching --template; every nudge to
-// a target with a marker file in failDir fails without logging success.
+// its argv. Every nudge to a target with a marker file in failDir fails
+// without logging success.
 func (f cascadeFake) body() string {
 	var b strings.Builder
 	b.WriteString("case \"$1\" in\n")
@@ -181,24 +181,15 @@ func (f cascadeFake) body() string {
 	if f.rigJSON != "" {
 		b.WriteString("rig) printf '%s\\n' '" + f.rigJSON + "' ;;\n")
 	}
+	var rows []string
+	for tmpl, names := range f.members {
+		for _, name := range names {
+			rows = append(rows, `{"name":"`+name+`","template":"`+tmpl+`","last_active":"2026-01-01T00:00:00Z"}`)
+		}
+	}
 	b.WriteString("session)\n")
 	b.WriteString("  if [ \"$2\" = \"list\" ]; then\n")
-	b.WriteString("    tmpl=''\n")
-	b.WriteString("    shift 2\n")
-	b.WriteString("    while [ $# -gt 0 ]; do\n")
-	b.WriteString("      if [ \"$1\" = \"--template\" ] && [ $# -ge 2 ]; then tmpl=\"$2\"; break; fi\n")
-	b.WriteString("      shift\n")
-	b.WriteString("    done\n")
-	b.WriteString("    case \"$tmpl\" in\n")
-	for tmpl, names := range f.members {
-		sessions := make([]string, 0, len(names))
-		for _, name := range names {
-			sessions = append(sessions, `{"name":"`+name+`"}`)
-		}
-		b.WriteString("      '" + tmpl + "') printf '%s\\n' '{\"sessions\":[" + strings.Join(sessions, ",") + "]}' ;;\n")
-	}
-	b.WriteString("      *) printf '%s\\n' '{\"sessions\":[]}' ;;\n")
-	b.WriteString("    esac\n")
+	b.WriteString("    printf '%s\\n' '{\"sessions\":[" + strings.Join(rows, ",") + "]}'\n")
 	b.WriteString("  elif [ \"$2\" = \"nudge\" ]; then\n")
 	b.WriteString("    tgt=\"$3\"\n")
 	b.WriteString("    if [ \"$3\" = \"--rig\" ]; then tgt=\"$5\"; fi\n")
@@ -453,7 +444,7 @@ func TestCascadeNudgeWakesRoutedPoolMember(t *testing.T) {
 // order has always done: an open dependent with an assignee is nudged at
 // that assignee with the unchanged message — whether or not it also carries
 // gc.routed_to, since a claimed bead belongs to its session and the route is
-// history — and without a pool lookup.
+// history.
 func TestCascadeNudgeKeepsAssigneePath(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not available; cascade-nudge-on-blocker-close.sh requires it")
@@ -485,9 +476,6 @@ func TestCascadeNudgeKeepsAssigneePath(t *testing.T) {
 			}
 			if !strings.Contains(logged, "gc session nudge worker-1 blocker ga-blk closed — your dependent ga-dep may be unblocked") {
 				t.Fatalf("the assigned dependent must keep the assignee nudge and message; gc calls:\n%s", logged)
-			}
-			if strings.Contains(logged, "gc session list") {
-				t.Fatalf("an assigned dependent needs no pool lookup; gc calls:\n%s", logged)
 			}
 			if strings.Contains(logged, "gc session nudge pool-1") {
 				t.Fatalf("a claimed bead belongs to its session; the route must not fire; gc calls:\n%s", logged)

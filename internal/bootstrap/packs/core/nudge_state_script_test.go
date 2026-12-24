@@ -62,9 +62,14 @@ func newOrderFake(t *testing.T) *orderFake {
 	}
 	f.binDir, f.logPath = fakeGCBin(t, `D='`+dir+`'
 answer() { if [ -f "$D/$1" ]; then cat "$D/$1"; else printf '%s\n' "$2"; fi; }
+send() {
+    [ -e "$D/kill-second-send" ] || return 0
+    echo x >> "$D/sends"
+    [ "$(wc -l < "$D/sends")" -ne 2 ] || kill -9 "$PPID"
+}
 case "$1" in
 events) answer events '' ;;
-rig) echo '{"rigs":[]}' ;;
+rig) answer rigs '{"rigs":[]}' ;;
 ready)
     [ ! -e "$D/ready.fail" ] || exit 1
     case "$*" in
@@ -72,7 +77,12 @@ ready)
     *in_progress*) answer claims '[]' ;;
     *) answer ready '[]' ;;
     esac ;;
-session) [ "$2" != list ] || answer sessions '{"sessions":[]}' ;;
+session)
+    case "$2" in
+    list) [ ! -e "$D/sessions.fail" ] || exit 1; answer sessions '{"sessions":[]}' ;;
+    nudge) send ;;
+    esac ;;
+mail) send ;;
 bd)
     case "$2" in
     dep) case "$*" in *direction=down*) answer down '[]' ;; *) answer up '[]' ;; esac ;;
@@ -111,10 +121,14 @@ func (f *orderFake) run(script string, extraEnv ...string) string {
 func (f *orderFake) tryRun(script string, extraEnv ...string) (string, error) {
 	f.t.Helper()
 	skip := map[string]struct{}{
-		"GC_WORK_NUDGE_IDLE_AFTER": {},
-		"GC_WORK_NUDGE_COOLDOWN":   {},
-		"SPAWN_STORM_THRESHOLD":    {},
-		"GC_ESCALATION_TARGET":     {},
+		"GC_WORK_NUDGE_IDLE_AFTER":            {},
+		"GC_WORK_NUDGE_COOLDOWN":              {},
+		"GC_WORK_NUDGE_PENDING_MAX":           {},
+		"GC_WORK_NUDGE_STATUS_CHECKS":         {},
+		"GC_CASCADE_NUDGE_PENDING_RETENTION":  {},
+		"GC_NUDGE_ON_ROUTE_PENDING_RETENTION": {},
+		"SPAWN_STORM_THRESHOLD":               {},
+		"GC_ESCALATION_TARGET":                {},
 	}
 	for _, keys := range []map[string]struct{}{cascadeNudgeEnvKeys, nudgeOnRouteEnvKeys, humanGateEnvKeys} {
 		for k := range keys {
@@ -198,7 +212,7 @@ func readyList(ids ...string) string {
 
 func sessionRow(name string, activeAgo, nudgedAgo time.Duration) string {
 	stamp := func(ago time.Duration) string { return time.Now().Add(-ago).UTC().Format(time.RFC3339) }
-	return fmt.Sprintf(`{"name":%q,"last_active":%q,"last_nudge_delivered_at":%q}`, name, stamp(activeAgo), stamp(nudgedAgo))
+	return fmt.Sprintf(`{"name":%q,"template":"gascity/pool","last_active":%q,"last_nudge_delivered_at":%q}`, name, stamp(activeAgo), stamp(nudgedAgo))
 }
 
 func humanGate(extra string) string {
