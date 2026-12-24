@@ -233,6 +233,16 @@ func decideBackstopAction(attempts int, last, now time.Time) backstopAction {
 	return backstopActionNudge
 }
 
+// backstopDeliveryObserver is a backstopPredicate told how its direct nudge
+// went. A notice handed to the conversation lane is the lane's to report.
+type backstopDeliveryObserver interface {
+	// delivered records a nudge that reached s.
+	delivered(s beads.Bead)
+	// undelivered reports a nudge to s that failed with err, and whether its
+	// attempt is to be refunded where the engine would otherwise keep it.
+	undelivered(s beads.Bead, err error) (refund bool)
+}
+
 // runNudgeBackstop drives pred over sessionBeads: for each session it governs
 // that is running and has outstanding work, it paces re-delivery of pred's
 // nudge content through the shared grace → nudge → backoff → give-up engine,
@@ -382,7 +392,9 @@ func runNudgeBackstop(
 			}
 			// A delivery whose turn start went unobserved
 			// (runtime.NudgeDelivered) is a delivery, logged as one.
+			observer, observed := pred.(backstopDeliveryObserver)
 			if err := sp.Nudge(sessName, runtime.TextContent(content)); !runtime.NudgeDelivered(err) {
+				refund := observed && observer.undelivered(*s, err)
 				if errors.Is(err, runtime.ErrSessionBusy) {
 					// The session went busy between revalidate and delivery,
 					// and the runtime typed nothing rather than interrupt its
@@ -405,8 +417,16 @@ func runNudgeBackstop(
 					fmt.Fprintf(stdout, "%s: %s is waiting on a pending interaction; deferred the nudge for %s without spending an attempt\n", label, sessName, target.ID) //nolint:errcheck // best-effort
 					continue
 				}
+				if refund {
+					pred.reserve(store, s, target, attempts, last, stdout)
+					fmt.Fprintf(stdout, "%s: %s refused the nudge for %s; deferred without spending an attempt: %v\n", label, sessName, target.ID, err) //nolint:errcheck // best-effort
+					continue
+				}
 				fmt.Fprintf(stdout, "%s: %s failed: %v\n", label, sessName, err) //nolint:errcheck // best-effort
 				continue
+			}
+			if observed {
+				observer.delivered(*s)
 			}
 			fmt.Fprintf(stdout, "%s: nudged %s for %s (attempt %d/%d)\n", label, sessName, target.ID, attempts+1, idleClaimNudgeMaxAttempts) //nolint:errcheck // best-effort
 		}

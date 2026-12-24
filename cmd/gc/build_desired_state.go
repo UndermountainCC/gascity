@@ -138,6 +138,11 @@ type DesiredStateResult struct {
 	// ContinuationClaimQueryPartial preserves existing pacing markers when an
 	// exact candidate/root read was incomplete or internally contradictory.
 	ContinuationClaimQueryPartial bool
+	// UnnamedDemandCounts holds, for each pool template with both a custom
+	// scale_check and a custom work_query, what its scale_check counted this
+	// pass. Such demand names no bead (nudgeUnnamedPoolDemand). A template whose
+	// check failed, was partial or did not run is absent.
+	UnnamedDemandCounts map[string]int
 	// RetiredPoolSeats holds, by session bead ID, the pool seats legacy
 	// realization retired to free a slot of a full pool
 	// (poolSeatsElsewhere.freeSlot). The session overlay leaves them out of
@@ -747,6 +752,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	var readyAssigned map[storeScopedBeadKey]bool
 	var storePartial bool
 	var scaleCheckCounts map[string]int
+	var unnamedDemandCounts map[string]int
 	var scaleCheckDemandByTemplate map[string]scaleCheckDemand
 	var poolScaleCheckPartialTemplates map[string]bool
 	var poolPartialRetentionTemplates map[string]bool
@@ -895,6 +901,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		}
 		subPhaseStart = trace.demandNow()
 		collected.CustomCounts, collected.CustomPartials = evaluatePendingPoolsMap(cfg, targets.pendingPools, stderr, trace)
+		unnamedDemandCounts = unnamedDemandCountsFor(cfg, targets.pendingPools, collected.CustomCounts, collected.CustomPartials)
 		recordDemandSubPhase(trace, "demand_snapshot.evaluate_pending_pools", subPhaseStart, map[string]any{
 			"pools": len(targets.pendingPools),
 		})
@@ -1127,6 +1134,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		ReadyAssigned:                      readyAssigned,
 		ContinuationClaimCandidates:        continuationClaimCandidates,
 		ContinuationClaimQueryPartial:      continuationClaimQueryPartial,
+		UnnamedDemandCounts:                unnamedDemandCounts,
 		NamedSessionDemand:                 named.workReady,
 		NamedSessionRoutedDemand:           named.routedDemand,
 		StoreQueryPartial:                  storePartial,
