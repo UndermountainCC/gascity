@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/orders"
 )
@@ -438,4 +439,39 @@ func TestRenudgeStaleHumanGatesHonorsIntervalForFormulaGates(t *testing.T) {
 	if sends := callsWithPrefix(calls, "gc mail send "); len(sends) != 1 {
 		t.Fatalf("want one reminder across two sweeps, got %d:\n%s", len(sends), strings.Join(calls, "\n"))
 	}
+}
+
+// Each human gate notice goes out once: the creation notice not again when its
+// event is read again, and the reminder again only after the re-nudge interval.
+func TestHumanGateNoticesGoOnceAndRemindAgainOnlyAfterTheInterval(t *testing.T) {
+	t.Run("creation notice", func(t *testing.T) {
+		f := newOrderFake(t)
+		f.answer("events", `{"seq":1,"type":"bead.created","payload":{"bead":{"id":"ga-gate","issue_type":"gate"}}}`+"\n")
+		f.answer("show-ga-gate", humanGate(""))
+		for range 3 {
+			f.run(notifyHumanGateScriptPath)
+		}
+		f.wantMails(1)
+	})
+	t.Run("reminder", func(t *testing.T) {
+		f := newOrderFake(t)
+		f.answer("gates", humanGate(""))
+		f.answer("show-ga-gate", humanGate(""))
+		f.run(renudgeHumanGateScriptPath)
+		f.run(renudgeHumanGateScriptPath)
+		f.wantMails(1)
+
+		remindedAgo := func(ago time.Duration) {
+			f.seed(renudgeStateFile, `{"ga-gate":"`+time.Now().Add(-ago).UTC().Format(time.RFC3339)+`"}`)
+		}
+		remindedAgo(50 * time.Minute) // inside the default 1h interval
+		f.run(renudgeHumanGateScriptPath)
+		f.wantMails(1)
+
+		remindedAgo(61 * time.Minute)
+		f.run(renudgeHumanGateScriptPath)
+		f.wantMails(2)
+		f.run(renudgeHumanGateScriptPath)
+		f.wantMails(2)
+	})
 }

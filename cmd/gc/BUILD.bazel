@@ -2000,6 +2000,7 @@ go_test(
         "initial_message_windows_test.go",
         "input_outcome_projection_test.go",
         "invocation_store_memo_test.go",
+        "joint_idle_nudge_test.go",
         "json_oddball_root_test.go",
         "json_output_test.go",
         "json_runtime_schema_test.go",
