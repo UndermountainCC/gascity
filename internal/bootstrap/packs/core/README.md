@@ -187,7 +187,8 @@ not be delivered is kept in `nudge-on-route-pending.json` or
 `cascade-nudge-on-blocker-close-pending.json`, beside the dedup state, and
 retested by every later run of its order, with or without a new event for the
 bead. Both orders are event triggered, so the retest happens when the order's
-event next fires. A pair on a suspended rig waits for the rig to resume. It
+event next fires. A pair already waiting stays while its bead's rig is
+suspended; the cascade order queues no new pair for a suspended rig. A pair
 leaves the list when it is sent, when its bead is closed, claimed or routed
 elsewhere, after the pending retention, or when the list outgrows its cap (the
 oldest go first). Dropping a pair that was never sent is logged and declared in
@@ -195,7 +196,9 @@ the run's outcome.
 
 Each run reads the event log, `gc ready`, `gc session list` and `gc rig list`
 at most once each, plus at most `GC_WORK_NUDGE_STATUS_CHECKS` `gc bd show`
-reads to find waiting beads that have finished.
+reads to find waiting beads that have finished. The cascade order also reads
+the dependency list of each closed bead and of each new dependent. A delivered
+pair costs one `gc session nudge` per session it wakes.
 
 | Variable | Default | Meaning |
 | -------- | ------- | ------- |
