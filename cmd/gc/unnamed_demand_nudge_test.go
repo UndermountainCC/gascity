@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +30,7 @@ type unnamedDemandCity struct {
 	cfg       *config.City
 	store     *beads.MemStore
 	sp        *runtime.Fake
+	log       bytes.Buffer // controller stdout
 }
 
 func newUnnamedDemandCity(t *testing.T, count, minActive, maxActive int) *unnamedDemandCity {
@@ -132,7 +137,7 @@ func (c *unnamedDemandCity) tick() {
 		standaloneCityStore: c.store,
 		sessionDrains:       newDrainTracker(),
 		rec:                 events.Discard,
-		stdout:              io.Discard,
+		stdout:              &c.log,
 		stderr:              io.Discard,
 	}
 	snapshot := cr.loadSessionBeadSnapshot()
@@ -143,17 +148,20 @@ func (c *unnamedDemandCity) tick() {
 	cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, cr.loadSessionBeadSnapshot(), nil, false)
 }
 
-// elapse moves the backstop's persisted pacing for seat into the past by d.
+// elapse moves the backstop's persisted pacing for seat, and the delivery stamp
+// its nudge left, into the past by d.
 func (c *unnamedDemandCity) elapse(d time.Duration, seats ...beads.Bead) {
 	c.t.Helper()
 	for _, seat := range seats {
-		at := c.seat(seat).Metadata["unnamed_demand_nudge_at"]
-		if at == "" {
-			continue
-		}
-		old := parseRFC3339OrZero(at).Add(-d).UTC().Format(time.RFC3339)
-		if err := c.store.SetMetadata(seat.ID, "unnamed_demand_nudge_at", old); err != nil {
-			c.t.Fatal(err)
+		for _, key := range []string{"unnamed_demand_nudge_at", "last_nudge_delivered_at"} {
+			at := c.seat(seat).Metadata[key]
+			if at == "" {
+				continue
+			}
+			old := parseRFC3339OrZero(at).Add(-d).UTC().Format(time.RFC3339)
+			if err := c.store.SetMetadata(seat.ID, key, old); err != nil {
+				c.t.Fatal(err)
+			}
 		}
 	}
 }
@@ -502,5 +510,255 @@ func TestCityRuntimeBeadReconcileTick_UnnamedDemandLeavesGeneratedQueryPoolsAlon
 	c.wantNudges(0)
 	if got := c.seat(seat).Metadata["unnamed_demand_nudge_at"]; got != "" {
 		t.Fatalf("marker = %q on a pool with the generated work query, want none", got)
+	}
+}
+
+func TestUnnamedDemandCountsForReportsOnlyAnsweredCustomPools(t *testing.T) {
+	custom := config.Agent{Name: "worker", ScaleCheck: "echo 2", WorkQuery: "printf '[]'"}
+	cfg := &config.City{Agents: []config.Agent{
+		custom,
+		{Name: "generated-query", ScaleCheck: "echo 2"},
+		{Name: "generated-check", WorkQuery: "printf '[]'"},
+	}}
+	pools := []poolEvalWork{{agentIdx: 0}, {agentIdx: 1}, {agentIdx: 2}}
+	counts := map[string]int{"worker": 2, "generated-query": 2, "generated-check": 2}
+
+	for _, tc := range []struct {
+		name     string
+		counts   map[string]int
+		partials map[string]bool
+		want     map[string]int
+	}{
+		{"answered", counts, nil, map[string]int{"worker": 2}},
+		{"answered with nothing", nil, nil, map[string]int{"worker": 0}},
+		{"partial is unknown, not zero", counts, map[string]bool{"worker": true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unnamedDemandCountsFor(cfg, pools, tc.counts, tc.partials); !maps.Equal(got, tc.want) {
+				t.Fatalf("counts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// dueSeat adds a seat whose grace has already passed.
+func (c *unnamedDemandCity) dueSeat(slot int, extra map[string]string) {
+	c.t.Helper()
+	meta := map[string]string{
+		"unnamed_demand_nudge_count": "0",
+		"unnamed_demand_nudge_at":    time.Now().Add(-2 * idleClaimNudgeGrace).UTC().Format(time.RFC3339),
+		"unnamed_demand_nudge_token": "token-" + strconv.Itoa(slot),
+	}
+	maps.Copy(meta, extra)
+	c.addSeat(slot, meta)
+}
+
+// backstop runs the unnamed-demand backstop alone over the open seats.
+func (c *unnamedDemandCity) backstop(demand unnamedDemand) {
+	c.t.Helper()
+	sessions, err := loadSessionBeads(c.store)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	nudgeUnnamedPoolDemand(c.sp, c.cfg, beads.SessionStore{Store: c.store}, sessions, demand, time.Now(), &c.log)
+}
+
+func holdsNoWork(beads.Bead) (bool, error) { return false, nil }
+
+func TestCityRuntimeBeadReconcileTick_UnnamedDemandDialogSeatLeavesTheCount(t *testing.T) {
+	c := newUnnamedDemandCity(t, 1, 2, 5)
+	blocked, idle := c.addSeat(1, nil), c.addSeat(2, nil)
+	c.sp.SetPendingInteraction(blocked.Metadata["session_name"], &runtime.PendingInteraction{RequestID: "r1"})
+	c.settle(blocked, idle)
+
+	c.tick()
+
+	if got := len(c.nudgesTo(blocked)); got != 0 {
+		t.Fatalf("nudges to the seat with an open dialog = %d, want 0", got)
+	}
+	if got := len(c.nudgesTo(idle)); got != 1 {
+		t.Fatalf("nudges to the idle seat = %d, want 1", got)
+	}
+}
+
+// Some providers report a block only when asked to deliver.
+func TestCityRuntimeBeadReconcileTick_UnnamedDemandRefusedDeliveryLeavesTheCount(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		attempts string // the refused seat's, after the tick
+		wantIdle int    // nudges to the other seat
+	}{
+		{"agent blocked", runtime.ErrAgentBlocked, "0", 1},
+		{"busy", runtime.ErrSessionBusy, "0", 1},
+		{"pending interaction", runtime.ErrPendingInteraction, "0", 1},
+		{"session not found", runtime.ErrSessionNotFound, "0", 1},
+		{"an error that may have delivered", errors.New("timed out"), "1", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnnamedDemandCity(t, 1, 2, 5)
+			refused, idle := c.addSeat(1, nil), c.addSeat(2, nil)
+			c.sp.NudgeErrors = map[string]error{refused.Metadata["session_name"]: tc.err}
+			c.settle(refused, idle)
+
+			c.tick()
+
+			if got := len(c.nudgesTo(refused)); got != 1 {
+				t.Fatalf("delivery tries on the first seat = %d, want 1", got)
+			}
+			if got := len(c.nudgesTo(idle)); got != tc.wantIdle {
+				t.Fatalf("nudges to the second seat = %d, want %d", got, tc.wantIdle)
+			}
+			got := c.seat(refused).Metadata
+			if got["unnamed_demand_nudge_count"] != tc.attempts {
+				t.Fatalf("attempts kept = %q, want %q", got["unnamed_demand_nudge_count"], tc.attempts)
+			}
+			if got["last_nudge_delivered_at"] != "" {
+				t.Fatalf("delivery stamp = %q on a failed delivery, want none", got["last_nudge_delivered_at"])
+			}
+			if tc.wantIdle > 0 && c.seat(idle).Metadata["last_nudge_delivered_at"] == "" {
+				t.Fatal("no delivery stamp on the nudged seat")
+			}
+		})
+	}
+}
+
+func TestNudgeUnnamedPoolDemandHoldsAfterAClaimNudge(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ago  time.Duration
+		want int
+	}{
+		{"inside the window", idleClaimNudgeGrace / 3, 0},
+		{"past it", 2 * idleClaimNudgeGrace, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnnamedDemandCity(t, 1, 0, 5)
+			c.dueSeat(1, map[string]string{idleClaimNudgeAtKey: time.Now().Add(-tc.ago).UTC().Format(time.RFC3339)})
+
+			c.backstop(unnamedDemand{counts: map[string]int{"worker": 1}, holdsWork: holdsNoWork})
+
+			c.wantNudges(tc.want)
+		})
+	}
+}
+
+func TestNudgeUnnamedPoolDemandReadsNoWorkOnceTheCountIsSpent(t *testing.T) {
+	c := newUnnamedDemandCity(t, 1, 0, 5)
+	for slot := 1; slot <= 3; slot++ {
+		c.dueSeat(slot, nil)
+	}
+	reads := 0
+	demand := unnamedDemand{
+		counts:    map[string]int{"worker": 1},
+		holdsWork: func(beads.Bead) (bool, error) { reads++; return false, nil },
+	}
+
+	c.backstop(demand)
+	if reads != 1 {
+		t.Fatalf("live work reads = %d, want 1", reads)
+	}
+	c.backstop(demand) // the nudged seat still has the whole count
+	if reads != 1 {
+		t.Fatalf("live work reads once the count is spent = %d, want 1", reads)
+	}
+	c.wantNudges(1)
+}
+
+func TestCityRuntimeBeadReconcileTick_UnnamedDemandRearmsSlowlyOnceSpent(t *testing.T) {
+	c := newUnnamedDemandCity(t, 1, 0, 5)
+	seat := c.addSeat(1, nil)
+	name := seat.Metadata["session_name"]
+	c.settle(seat)
+	for range idleClaimNudgeMaxAttempts + 1 { // the last tick finds the run spent
+		c.tick()
+		c.elapse(2*idleClaimNudgeBackoff, seat)
+	}
+	c.wantNudges(idleClaimNudgeMaxAttempts)
+	sinceLast := 4 * idleClaimNudgeBackoff // elapsed after the last nudge and after that tick
+	spentLines := func() int { return strings.Count(c.log.String(), "has not claimed after") }
+
+	// Every tick is a fresh controller, so the re-arm is read from the store.
+	c.elapse(unnamedDemandNudgeRearm-time.Minute-sinceLast, seat)
+	c.tick()
+	c.wantNudges(idleClaimNudgeMaxAttempts)
+
+	// A refused re-arm is not the window's nudge.
+	c.elapse(2*time.Minute, seat)
+	c.sp.NudgeErrors = map[string]error{name: runtime.ErrSessionBusy}
+	c.tick()
+	c.sp.NudgeErrors = nil
+	c.wantNudges(idleClaimNudgeMaxAttempts + 1) // the refused try
+	c.tick()
+	c.wantNudges(idleClaimNudgeMaxAttempts + 2)
+
+	c.tick()
+	c.elapse(2*idleClaimNudgeBackoff, seat)
+	c.tick()
+	c.wantNudges(idleClaimNudgeMaxAttempts + 2)
+
+	c.elapse(unnamedDemandNudgeRearm, seat)
+	c.tick()
+	c.tick()
+	c.wantNudges(idleClaimNudgeMaxAttempts + 3)
+	if got := spentLines(); got != 1 {
+		t.Fatalf("spent attempts logged %d times, want once:\n%s", got, c.log.String())
+	}
+
+	c.setCount(0)
+	c.tick()
+	if got := c.seat(seat).Metadata["unnamed_demand_nudge_exhausted"]; got != "" {
+		t.Fatalf("exhausted mark after the count returned to 0 = %q, want cleared", got)
+	}
+}
+
+func TestNudgeUnnamedPoolDemandSkipsTriggeredAndDrainingSeats(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		extra    map[string]string
+		draining bool
+		want     int
+	}{
+		{name: "idle seat", want: 1},
+		{name: "seat with a trigger", extra: map[string]string{beadmeta.TriggerBeadIDMetadataKey: "w-1"}},
+		{name: "drain in progress", draining: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnnamedDemandCity(t, 1, 0, 5)
+			c.dueSeat(1, tc.extra)
+
+			c.backstop(unnamedDemand{
+				counts:    map[string]int{"worker": 1},
+				holdsWork: holdsNoWork,
+				draining:  func(string) bool { return tc.draining },
+			})
+
+			c.wantNudges(tc.want)
+		})
+	}
+}
+
+func TestCityRuntimeBeadReconcileTick_UnnamedDemandSuspendedNudgesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		suspend func(*config.City)
+		want    int
+	}{
+		{"nothing suspended", func(*config.City) {}, 1},
+		{"suspended agent", func(cfg *config.City) { cfg.Agents[0].Suspended = true }, 0},
+		{"suspended rig", func(cfg *config.City) { cfg.Rigs[0].Suspended = true }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnnamedDemandCity(t, 1, 0, 5)
+			c.cfg.Rigs = []config.Rig{{Name: "rig-a", Path: t.TempDir()}}
+			c.cfg.Agents[0].Dir = "rig-a"
+			seat := c.addSeat(1, map[string]string{"template": "rig-a/worker", "agent_name": "rig-a/worker-1"})
+			c.settle(seat)
+
+			tc.suspend(c.cfg)
+			c.tick()
+
+			c.wantNudges(tc.want)
+		})
 	}
 }
