@@ -114,8 +114,15 @@ func TestCascadeNudgeRoutesCrossRig(t *testing.T) {
 	if strings.Contains(body, "$(bd dep list") {
 		t.Error("cascade-nudge script must not run bare `bd dep list` (--rig is a gc flag, not a bd flag)")
 	}
-	if !strings.Contains(body, ".hq != true") {
-		t.Error("cascade-nudge script must exclude the HQ entry from the prefix->rig lookup; missing `.hq != true`")
+	lib, err := fs.ReadFile(PackFS, "assets/scripts/work_nudge.sh")
+	if err != nil {
+		t.Fatalf("reading work_nudge.sh: %v", err)
+	}
+	if !strings.Contains(body, "set_rig_args") {
+		t.Error("cascade-nudge script must resolve each bead's rig with set_rig_args; missing")
+	}
+	if !strings.Contains(string(lib), ".hq != true") {
+		t.Error("set_rig_args must exclude the HQ entry from the prefix->rig lookup; missing `.hq != true`")
 	}
 }
 

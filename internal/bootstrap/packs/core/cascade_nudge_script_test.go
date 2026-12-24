@@ -611,6 +611,7 @@ bd) case "$*" in
     *direction=down*) `+down+` ;;
     *) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
     esac ;;
+session) [ "$2" != list ] || printf '%s\n' '{"sessions":[]}' ;;
 esac
 exit 0
 `)
@@ -708,6 +709,7 @@ bd) case "$*" in
     *direction=down*) printf '%s\n' '[{"id":"ga-blk","status":"closed"},{"id":"ga-other","status":"open"}]' ;;
     *) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
     esac ;;
+session) [ "$2" != list ] || printf '%s\n' '{"sessions":[]}' ;;
 esac
 exit 0
 `)
@@ -757,6 +759,7 @@ bd) case "$*" in
     *direction=down*) cat '`+downPath+`' ;;
     *) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
     esac ;;
+session) [ "$2" != list ] || printf '%s\n' '{"sessions":[]}' ;;
 esac
 exit 0
 `)

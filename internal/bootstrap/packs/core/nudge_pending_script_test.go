@@ -288,7 +288,7 @@ func TestWorkNudgesBoundTheWaitingList(t *testing.T) {
 			f.run(nudgeOnRouteScriptPath, "GC_WORK_NUDGE_STATUS_CHECKS=1")
 		}
 		got := f.calls("gc bd show ")
-		if len(got) != 3 || strings.Join(got, ",") != "gc bd show ga-a --json,gc bd show ga-b --json,gc bd show ga-c --json" {
+		if len(got) != 3 || strings.TrimSpace(strings.Join(got, ",")) != "gc bd show ga-a --json,gc bd show ga-b --json,gc bd show ga-c --json" {
 			t.Fatalf("bead reads = %v, want one per run, each pair in turn", got)
 		}
 	})
