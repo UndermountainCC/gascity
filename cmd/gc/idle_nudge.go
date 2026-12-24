@@ -247,6 +247,19 @@ type poolClaimBackstop struct {
 	drain poolClaimDrain
 	// stdout logs a nudge that goes past a busy hold (boundedBusyHold).
 	stdout io.Writer
+	// unnamed makes the methods that write to the store keep the
+	// unnamed-demand marker and breadcrumb instead, with no terminal action:
+	// unnamedDemandBackstop embeds this type and reuses them.
+	unnamed bool
+}
+
+// holdBreadcrumb names the hold breadcrumb key and log label observeHold and
+// clearHold use.
+func (p poolClaimBackstop) holdBreadcrumb() (key, label string) {
+	if p.unnamed {
+		return unnamedDemandNudgeHoldKey, unnamedDemandNudgeLabel
+	}
+	return idleClaimNudgeHoldKey, idleClaimNudgeLabel
 }
 
 // poolContinuationBackstop is the backstopPredicate for a graph-v2 successor
@@ -612,12 +625,14 @@ func (p poolClaimBackstop) revalidate(s beads.Bead, sessName string, target back
 // observeHold implements backstopHoldObserver with the claim backstop's
 // breadcrumb (observeClaimHold).
 func (p poolClaimBackstop) observeHold(store beads.Store, s *beads.Bead, reason string, stdout io.Writer) {
-	observeClaimHold(store, s, idleClaimNudgeHoldKey, reason, p.now, idleClaimNudgeLabel, stdout)
+	key, label := p.holdBreadcrumb()
+	observeClaimHold(store, s, key, reason, p.now, label, stdout)
 }
 
 // clearHold implements backstopHoldObserver (clearClaimHold).
 func (p poolClaimBackstop) clearHold(store beads.Store, s *beads.Bead, stdout io.Writer) {
-	clearClaimHold(store, s, idleClaimNudgeHoldKey, idleClaimNudgeLabel, stdout)
+	key, label := p.holdBreadcrumb()
+	clearClaimHold(store, s, key, label, stdout)
 }
 
 // claimNudgeBusyHold names what keeps a claim nudge from being typed into
@@ -787,12 +802,19 @@ func parseClaimHold(v string) (string, time.Time) {
 }
 
 func (p poolClaimBackstop) observe(store beads.Store, s *beads.Bead, target backstopTarget, now time.Time, stdout io.Writer) {
+	if p.unnamed {
+		writeSessionMetadata(store, s, unnamedDemandMarkerFor(*s, 0, now), unnamedDemandNudgeLabel, stdout)
+		return
+	}
 	// A new assignment, or a new incarnation, starts without the old latch.
 	clearIdleClaimLatch(store, s, stdout)
 	writeIdleClaimMarker(store, s, target.ID, 0, now, stdout)
 }
 
 func (p poolClaimBackstop) reserve(store beads.Store, s *beads.Bead, target backstopTarget, attempts int, now time.Time, stdout io.Writer) bool {
+	if p.unnamed {
+		return writeSessionMetadata(store, s, unnamedDemandMarkerFor(*s, attempts, now), unnamedDemandNudgeLabel, stdout)
+	}
 	return writeIdleClaimMarker(store, s, target.ID, attempts, now, stdout)
 }
 
@@ -811,6 +833,11 @@ func (p poolClaimBackstop) reserve(store beads.Store, s *beads.Bead, target back
 // request is latched per incarnation (stalledLatchHolds) before it is made,
 // and the attempt marker is left at the cap, so the next ticks stay silent.
 func (p poolClaimBackstop) exhausted(store beads.Store, s *beads.Bead, stdout io.Writer) {
+	// Unnamed demand names no bead the seat failed to claim, so there is
+	// nothing to drain it for.
+	if p.unnamed {
+		return
+	}
 	if stalledLatchHolds(s, idleClaimNudgeStalledKey, idleClaimNudgeStalledTokenKey, p.now) {
 		return
 	}
@@ -845,6 +872,10 @@ func (p poolClaimBackstop) exhausted(store beads.Store, s *beads.Bead, stdout io
 // gone or unbound, which leaves that notice nothing to claim, and a trigger
 // claimed before the backstop first saw it left no marker.
 func (p poolClaimBackstop) clear(store beads.Store, s *beads.Bead, stdout io.Writer) bool {
+	if p.unnamed {
+		return s.Metadata[unnamedDemandNudgeAtKey] != "" &&
+			writeSessionMetadata(store, s, unnamedDemandMarkerPatch("", "", "", ""), unnamedDemandNudgeLabel, stdout)
+	}
 	wiped := clearIdleClaimMarker(store, s, stdout)
 	withdrawWarmBindNotice(store, s, "the claim backstop found no work outstanding", stdout)
 	return wiped

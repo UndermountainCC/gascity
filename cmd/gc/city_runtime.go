@@ -3734,6 +3734,14 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		copy(claimWorkStoreRefs, assignedWorkStoreRefs)
 		copy(claimWorkStoreRefs[len(assignedWorkBeads):], result.ReadyUnassignedRoutedWorkStoreRefs)
 		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
+		nudgeUnnamedPoolDemand(cr.sp, cr.cfg, sessStore, stalledPoolBeads, unnamedDemand{
+			counts:       result.UnnamedDemandCounts,
+			assignedWork: result.AssignedWorkBeads,
+			holdsWork:    unnamedDemandSeatWork(cr.workLegs()),
+			draining: func(id string) bool {
+				return cr.sessionDrains != nil && cr.sessionDrains.get(id) != nil
+			},
+		}, time.Now(), cr.stdout)
 		nudgeStalledPoolContinuations(
 			cr.sp,
 			cr.cfg,
