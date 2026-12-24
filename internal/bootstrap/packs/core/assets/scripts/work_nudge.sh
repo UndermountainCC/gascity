@@ -1,29 +1,63 @@
 #!/usr/bin/env bash
-# work_nudge.sh — which beads a work nudge may announce, and which sessions it
-# may wake. Sourced after state_lib.sh by the orders that nudge for work.
-# Notices about human gates do not use it: a gate asks for the decision that
-# would lift a hold.
+# work_nudge.sh — which beads a work nudge may announce, which sessions it may
+# wake, and the list of pairs still waiting to be sent. Sourced after
+# order_outcome.sh and state_lib.sh by the orders that nudge for work. Notices
+# about human gates do not use it: a gate asks for the decision that would lift
+# a hold.
 #
 # A bead is claimable when gc's ready query lists it (so it is not deferred,
 # waiting on a future defer_until, or held by an open blocker), it carries no
-# hold label, and its hold.until metadata (a UTC timestamp) is not in the
-# future.
+# hold label, and its hold.until metadata is absent, empty or past. hold.until
+# is a UTC timestamp (2006-01-02T15:04:05Z); any other value holds the bead.
 #
-# A routed target's session is woken only when it is idle: its last activity is
-# at least GC_WORK_NUDGE_IDLE_AFTER old and no nudge was delivered to it within
-# GC_WORK_NUDGE_COOLDOWN. A session that reports neither time is idle.
+# A session is woken only when it is idle: gc knows its last activity, that is
+# at least GC_WORK_NUDGE_IDLE_AFTER old, and no nudge was delivered to it within
+# GC_WORK_NUDGE_COOLDOWN. A session that reports no activity is not idle. A
+# target with no active session is nudged directly. Each session is woken at
+# most once per run.
+#
+# A pair that cannot be sent yet waits in the order's pending file and is
+# retested by each later run of the order, whether or not the bead emits
+# another event. It leaves the list when it is sent, its bead is closed or
+# claimed or routed elsewhere, it is older than the pending retention, or the
+# list holds more than GC_WORK_NUDGE_PENDING_MAX. At most
+# GC_WORK_NUDGE_STATUS_CHECKS waiting beads are read per run to find the
+# finished ones, least recently read first.
 
 WORK_NUDGE_HOLD_LABELS="${GC_WORK_NUDGE_HOLD_LABELS:-hold:mayor,hold:external,awaiting-owner}"
 WORK_NUDGE_IDLE_AFTER="${GC_WORK_NUDGE_IDLE_AFTER:-90s}"
 WORK_NUDGE_COOLDOWN="${GC_WORK_NUDGE_COOLDOWN:-3m}"
+WORK_NUDGE_PENDING_MAX="${GC_WORK_NUDGE_PENDING_MAX:-100}"
+WORK_NUDGE_STATUS_CHECKS="${GC_WORK_NUDGE_STATUS_CHECKS:-10}"
 
-# Ids of the claimable beads, one per line, once read_claimable has succeeded.
+# jq: the epoch seconds of a UTC timestamp, null for anything else.
+WORK_NUDGE_JQ_UTC='def utc_epoch:
+    if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+]00:00)$")
+    then (.[0:19] + "Z") | (try fromdateiso8601 catch null)
+    else null end;'
+
+# One row per bead gc ready lists, once read_claimable has succeeded:
+# id, free|held|badhold, gc.routed_to, assignee ("-" when unset).
+READY_ROWS=""
 CLAIMABLE=""
+BADHOLD=""
 CLAIMABLE_READ=""
 # Why the claimable beads could not be read; empty while they have not failed.
 CLAIMABLE_ERROR=""
-# Sessions already woken by this run.
+# One row per active session, once read_sessions has succeeded:
+# idle|busy|unknown, name, template, alias, session_name, id ("-" when unset).
+SESSIONS=""
+SESSIONS_READ=""
+SESSIONS_ERROR=""
+# Sessions and targets already nudged, or tried, by this run.
 WOKEN=" "
+NUDGED=0
+RIGS_JSON=""
+RIGS_READ=""
+# Pairs waiting to be sent: key -> {bead, kind, target, message, since,
+# checked, warned}.
+PENDING='{}'
+PENDING_FILE=""
 
 # Convert a simple Go-style duration (Ns/Nm/Nh) to whole seconds.
 duration_to_seconds() {
@@ -33,6 +67,45 @@ duration_to_seconds() {
         *s) echo "${1%s}" ;;
         *)  echo "$1" ;;
     esac
+}
+
+# load_rigs builds the prefix->rig lookup, once per run. Best-effort: a
+# single-rig city resolves nothing and runs the bd/gc calls in their default
+# scope.
+load_rigs() {
+    [ -z "$RIGS_READ" ] || return 0
+    RIGS_JSON="$(gc rig list --json 2>/dev/null || true)"
+    RIGS_READ=1
+}
+
+# set_rig_args ID, after load_rigs, resolves the bead's rig into
+# RIG_ARG1/RIG_ARG2 ("--rig" "<name>"), or leaves them empty when the prefix is
+# unknown. Callers expand them with ${RIG_ARG1:+...} so an empty result adds no
+# arguments under `set -u`.
+set_rig_args() {
+    RIG_ARG1=""
+    RIG_ARG2=""
+    RIG_SUSPENDED=""
+    [ -n "$RIGS_JSON" ] || return 0
+    _prefix="${1%%-*}"
+    [ -n "$_prefix" ] && [ "$_prefix" != "$1" ] || return 0
+    # Exclude the HQ entry: `gc rig list` reports the city root as a rig with
+    # an hq=true flag and its own prefix, but it is not a declared rig binding,
+    # so `gc --rig <cityName>` cannot resolve it. Leaving RIG_ARG empty for HQ
+    # beads falls back to default scope, which is where they live.
+    _rig="$(printf '%s' "$RIGS_JSON" \
+        | jq -r --arg p "$_prefix" '(.rigs // [])[] | select(.prefix == $p and (.hq != true)) | .name' 2>/dev/null \
+        | head -1)"
+    if [ -n "$_rig" ]; then
+        RIG_ARG1="--rig"
+        RIG_ARG2="$_rig"
+    fi
+    # A suspended rig is left cold: any bd read restarts its retired proxy.
+    # RIG_SUSPENDED tells the caller to leave the bead until the rig resumes.
+    if [ -n "$_rig" ] && printf '%s' "$RIGS_JSON" \
+        | jq -e --arg r "$_rig" '(.rigs // [])[] | select(.name == $r and .suspended == true)' >/dev/null 2>&1; then
+        RIG_SUSPENDED=1
+    fi
 }
 
 # read_claimable reads the claimable beads, once per run. It fails when gc ready
@@ -48,17 +121,26 @@ read_claimable() {
         return 1
     fi
     if ! printf '%s' "$listing" | json_is array ||
-        ! CLAIMABLE="$(printf '%s' "$listing" | jq -r --arg holds "$WORK_NUDGE_HOLD_LABELS" '
+        ! READY_ROWS="$(printf '%s' "$listing" | jq -r --arg holds "$WORK_NUDGE_HOLD_LABELS" "$WORK_NUDGE_JQ_UTC"'
+            def field: ((strings | select(. != "")) // "-");
             ($holds | split(",")) as $holds
-            | (now | todateiso8601) as $now
             | .[]
-            | select(((.labels // []) | any(.[]; . as $l | any($holds[]; . == $l)) | not)
-                     and (((.metadata // {})["hold.until"] // "" | tostring) <= $now))
-            | .id')"; then
-        CLAIMABLE=""
+            | (.metadata // {}) as $m
+            | $m["hold.until"] as $raw
+            | (if $raw == null or $raw == "" then "free"
+               else ($raw | utc_epoch) as $until
+                    | if $until == null then "badhold" elif $until > now then "held" else "free" end
+               end) as $timed
+            | (if $timed == "free" and ((.labels // []) | any(.[]; . as $l | any($holds[]; . == $l)))
+               then "held" else $timed end) as $hold
+            | [.id, $hold, ($m["gc.routed_to"] | field), (.assignee | field)]
+            | @tsv')"; then
+        READY_ROWS=""
         CLAIMABLE_ERROR="gc ready answered without a readable JSON array"
         return 1
     fi
+    CLAIMABLE="$(awk -F'\t' '$2 == "free" { print $1 }' <<<"$READY_ROWS")"
+    BADHOLD="$(awk -F'\t' '$2 == "badhold" { print $1 }' <<<"$READY_ROWS")"
     CLAIMABLE_READ=1
 }
 
@@ -69,46 +151,258 @@ is_claimable() {
     grep -Fxq -- "$1" <<<"$CLAIMABLE"
 }
 
-# nudge_routed_target TARGET MESSAGE wakes the sessions a gc.routed_to target
-# names. A multi-session pool routes to the pool BASE
-# (NormalizePoolRouteTarget collapses slot -> base), which is the members'
-# `template`, not a session name, and `gc session nudge` cannot target it. So
-# the active members are listed by template and each idle one is nudged. A
-# target with no members (a single-session agent, or an explicit slot name) is
-# nudged directly. Succeeds when a nudge was delivered; fails, so the caller
-# records nothing, when none was, including when no member is idle. No --rig:
-# gc.routed_to is city-qualified and may name a rig other than the bead's.
-nudge_routed_target() {
-    local target="$1"
-    local message="$2"
-    local listing members idle member sent=1
-    listing="$(gc session list --json --state active --template "$target" 2>/dev/null)" || return 1
-    printf '%s' "$listing" | json_is object || return 1
-    members="$(printf '%s' "$listing" | jq -r \
-        --argjson quiet "$(duration_to_seconds "$WORK_NUDGE_IDLE_AFTER")" \
-        --argjson cooldown "$(duration_to_seconds "$WORK_NUDGE_COOLDOWN")" '
-        def older_than($s):
-            (. // "") as $t
-            | $t == "" or (now - ($t | sub("\\.[0-9]+"; "") | fromdateiso8601? // 0)) >= $s;
-        (.sessions // [])[]
-        | [(if (.last_active | older_than($quiet))
-               and (.last_nudge_delivered_at | older_than($cooldown))
-            then "idle" else "busy" end),
-           (.name // .id)]
-        | @tsv' 2>/dev/null)" || return 1
-    if [ -z "$members" ]; then
-        gc session nudge "$target" "$message" >/dev/null 2>&1
-        return
+# waiting_status STATUS succeeds when a bead in STATUS may still be announced
+# later: it is neither finished nor claimed. An unreported status may.
+waiting_status() {
+    case "$1" in
+        ""|-|open|deferred|blocked) return 0 ;;
+    esac
+    return 1
+}
+
+# superseded BEAD KIND TARGET succeeds when the ready row names another route
+# (KIND route) or assignee (KIND assignee) than TARGET.
+superseded() {
+    local column=3
+    local current
+    [ "$2" != "assignee" ] || column=4
+    current="$(awk -F'\t' -v id="$1" -v c="$column" '$1 == id { print $c; exit }' <<<"$READY_ROWS")"
+    [ -n "$current" ] && [ "$current" != "-" ] && [ "$current" != "$3" ]
+}
+
+# read_sessions lists the active sessions, once per run. It fails when the list
+# cannot be read: that proves no session idle.
+read_sessions() {
+    local listing
+    [ -z "$SESSIONS_ERROR" ] || return 1
+    [ -z "$SESSIONS_READ" ] || return 0
+    if ! listing="$(gc session list --json --state active 2>/dev/null)" ||
+        ! printf '%s' "$listing" | json_is object ||
+        ! SESSIONS="$(printf '%s' "$listing" | jq -r \
+            --argjson quiet "$(duration_to_seconds "$WORK_NUDGE_IDLE_AFTER")" \
+            --argjson cooldown "$(duration_to_seconds "$WORK_NUDGE_COOLDOWN")" "$WORK_NUDGE_JQ_UTC"'
+            def field: ((strings | select(. != "")) // "-");
+            (.sessions // [])[]
+            | (.last_active | utc_epoch) as $active
+            | .last_nudge_delivered_at as $raw
+            | (if $raw == null or $raw == "" then 0 else ($raw | utc_epoch) end) as $nudged
+            | [(if $active == null or $nudged == null then "unknown"
+                elif (now - $active) >= $quiet and (now - $nudged) >= $cooldown then "idle"
+                else "busy" end),
+               ((.name // .id) | field), (.template | field), (.alias | field),
+               (.session_name | field), (.id | field)]
+            | @tsv')"; then
+        SESSIONS=""
+        SESSIONS_ERROR="gc session list failed"
+        order_outcome_scope_skipped "gc session list" "$SESSIONS_ERROR; unsent pairs wait"
+        return 1
     fi
-    while IFS="$(printf '\t')" read -r idle member; do
-        [ "$idle" = "idle" ] && [ -n "$member" ] || continue
-        case "$WOKEN" in *" $member "*) continue ;; esac
-        if gc session nudge "$member" "$message" >/dev/null 2>&1; then
-            WOKEN="$WOKEN$member "
-            sent=0
+    SESSIONS_READ=1
+}
+
+# session_rows template|identity TARGET prints "state<TAB>name" for the active
+# sessions of that template, or for the one TARGET names.
+session_rows() {
+    awk -F'\t' -v mode="$1" -v t="$2" '
+        (mode == "template" && $3 == t) ||
+        (mode == "identity" && ($2 == t || $4 == t || $5 == t || $6 == t)) { print $1 "\t" $2 }' <<<"$SESSIONS"
+}
+
+was_woken() {
+    case "$WOKEN" in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# nudge_work_target route|assignee TARGET MESSAGE [rig args...] wakes what
+# TARGET names, and succeeds when a nudge was delivered. A multi-session pool
+# routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
+# which is the members' `template`, not a session name, and `gc session nudge`
+# cannot target it: each idle member is nudged. Anything else is one session,
+# nudged when it is idle or has no active row (a nudge is what wakes an asleep
+# seat). Rig args apply to an assignee only: gc.routed_to is city-qualified and
+# may name a rig other than the bead's.
+nudge_work_target() {
+    local kind="$1" target="$2" message="$3"
+    shift 3
+    local rows="" state member
+    local sent=1
+    read_sessions || return 1
+    if [ "$kind" = "route" ]; then
+        rows="$(session_rows template "$target")"
+        if [ -n "$rows" ]; then
+            while IFS=$'\t' read -r state member; do
+                [ "$state" = "idle" ] || continue
+                ! was_woken "$member" || continue
+                if gc session nudge "$member" "$message" >/dev/null 2>&1; then
+                    WOKEN="$WOKEN$member "
+                    sent=0
+                fi
+            done <<<"$rows"
+            return "$sent"
         fi
-    done <<MEMBERS
-$members
-MEMBERS
-    return "$sent"
+        rows="$(session_rows identity "$target")"
+        set --
+    else
+        rows="$(session_rows identity "$target")"
+        [ -n "$rows" ] || rows="$(session_rows template "$target")"
+    fi
+    ! was_woken "$target" || return 1
+    if [ -n "$rows" ]; then
+        while IFS=$'\t' read -r state member; do
+            [ "$state" = "idle" ] || return 1
+            ! was_woken "$member" || return 1
+        done <<<"$rows"
+    fi
+    # One attempt per target per run, delivered or not.
+    WOKEN="$WOKEN$target "
+    gc session nudge "$@" "$target" "$message" >/dev/null 2>&1 || return 1
+    if [ -n "$rows" ]; then
+        while IFS=$'\t' read -r state member; do
+            WOKEN="$WOKEN$member "
+        done <<<"$rows"
+    fi
+}
+
+# load_pending FILE sets PENDING to the waiting pairs FILE holds.
+load_pending() {
+    local content
+    PENDING_FILE="$1"
+    PENDING='{}'
+    [ -e "$1" ] || return 0
+    content="$(cat "$1" 2>/dev/null)" || content=""
+    if printf '%s' "$content" | json_is object; then
+        PENDING="$(printf '%s' "$content" | jq -c 'with_entries(select(.value
+            | type == "object" and (.since | type) == "number"
+              and all(.bead, .kind, .target, .message; type == "string" and . != "")))')"
+    else
+        echo "work_nudge: $1 holds no JSON object; the waiting list starts over" >&2
+    fi
+}
+
+save_pending() {
+    [ -e "$PENDING_FILE" ] || [ "$PENDING" != "{}" ] || return 0
+    save_json "$PENDING_FILE" "$PENDING"
+}
+
+# pending_edit [jq args...] FILTER applies FILTER to PENDING.
+pending_edit() {
+    local next
+    if next="$(printf '%s' "$PENDING" | jq -c "$@")" && printf '%s' "$next" | json_is object; then
+        PENDING="$next"
+    else
+        echo "work_nudge: a waiting-list edit failed; keeping the previous list" >&2
+    fi
+}
+
+pending_has() {
+    [ "$(printf '%s' "$PENDING" | jq -r --arg k "$1" 'has($k)')" = "true" ]
+}
+
+# pending_add KEY BEAD route|assignee TARGET MESSAGE queues a pair. A pair
+# already waiting keeps its age.
+pending_add() {
+    pending_edit --arg k "$1" --arg bead "$2" --arg kind "$3" --arg target "$4" --arg message "$5" \
+        'if has($k) then . else .[$k] = {bead: $bead, kind: $kind, target: $target, message: $message, since: now, checked: 0, warned: false} end'
+}
+
+pending_drop() {
+    pending_edit --arg k "$1" 'del(.[$k])'
+}
+
+# pending_lose KEY REASON gives up a pair that was never sent.
+pending_lose() {
+    echo "work_nudge: dropped $1 unsent: $2" >&2
+    order_outcome_scope_skipped "$1" "dropped unsent: $2"
+    pending_drop "$1"
+}
+
+# pending_process STATE_FILE RETENTION_SECONDS, after read_claimable, sends the
+# waiting pairs that can now be sent, oldest first. The state is saved after
+# each send, so a run the order timeout kills does not repeat it.
+pending_process() {
+    local state_file="$1" retention="$2"
+    local rows key bead kind target expired warned message
+    rows="$(printf '%s' "$PENDING" | jq -r --argjson keep "$retention" '
+        to_entries | sort_by(.value.since, .key)[]
+        | [.key, .value.bead, .value.kind, .value.target,
+           (if now - .value.since > $keep then "1" else "0" end),
+           (if .value.warned then "1" else "0" end), .value.message]
+        | @tsv')"
+    [ -n "$rows" ] || return 0
+    load_rigs
+    while IFS=$'\t' read -r key bead kind target expired warned message; do
+        if state_has "$key"; then
+            pending_drop "$key"
+            continue
+        fi
+        if [ "$expired" = "1" ]; then
+            pending_lose "$key" "not sent within the pending retention"
+            continue
+        fi
+        set_rig_args "$bead"
+        [ -z "$RIG_SUSPENDED" ] || continue
+        if ! is_claimable "$bead"; then
+            if [ "$warned" = "0" ] && grep -Fxq -- "$bead" <<<"$BADHOLD"; then
+                echo "work_nudge: $key is held: hold.until of $bead is not a UTC timestamp" >&2
+                order_outcome_scope_skipped "$key" "held: hold.until of $bead is not a UTC timestamp"
+                pending_edit --arg k "$key" '.[$k].warned = true'
+            fi
+            continue
+        fi
+        if superseded "$bead" "$kind" "$target"; then
+            echo "work_nudge: dropped $key: $bead no longer goes to $target" >&2
+            pending_drop "$key"
+            continue
+        fi
+        if [ "$kind" = "assignee" ]; then
+            nudge_work_target assignee "$target" "$message" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} || continue
+        else
+            nudge_work_target route "$target" "$message" || continue
+        fi
+        state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        save_state "$state_file"
+        pending_drop "$key"
+        save_pending
+        NUDGED=$((NUDGED + 1))
+    done <<<"$rows"
+    pending_drop_finished
+    pending_cap
+}
+
+# pending_drop_finished reads the status of waiting beads that are not
+# claimable, and drops those closed or claimed. A failed read keeps the pair.
+pending_drop_finished() {
+    local rows key bead status
+    local checks=0
+    rows="$(printf '%s' "$PENDING" | jq -r \
+        'to_entries | sort_by((.value.checked // 0), .value.since, .key)[] | [.key, .value.bead] | @tsv')"
+    [ -n "$rows" ] || return 0
+    while IFS=$'\t' read -r key bead; do
+        [ "$checks" -lt "$WORK_NUDGE_STATUS_CHECKS" ] || break
+        ! is_claimable "$bead" || continue
+        set_rig_args "$bead"
+        [ -z "$RIG_SUSPENDED" ] || continue
+        checks=$((checks + 1))
+        status="$(gc bd show "$bead" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} --json 2>/dev/null \
+            | jq -r 'if type == "array" then .[0] else . end | .status // ""' 2>/dev/null)" || status=""
+        if waiting_status "$status"; then
+            pending_edit --arg k "$key" '.[$k].checked = now'
+        else
+            echo "work_nudge: dropped $key: $bead is $status" >&2
+            pending_drop "$key"
+        fi
+    done <<<"$rows"
+}
+
+# pending_cap drops the oldest pairs beyond WORK_NUDGE_PENDING_MAX.
+pending_cap() {
+    local keys key
+    keys="$(printf '%s' "$PENDING" | jq -r --argjson max "$WORK_NUDGE_PENDING_MAX" \
+        'to_entries | sort_by(.value.since, .key) | .[0:([length - $max, 0] | max)][] | .key')"
+    [ -n "$keys" ] || return 0
+    while IFS= read -r key; do
+        pending_lose "$key" "the waiting list is full ($WORK_NUDGE_PENDING_MAX)"
+    done <<<"$keys"
 }

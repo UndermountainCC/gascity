@@ -8,12 +8,13 @@
 # This order subscribes to bead.closed events. For each closed bead it
 # resolves the dependents linked by a `blocks` dependency and nudges every
 # dependent that no blocker still holds once this one has closed (see
-# still_held) and that is claimable (see work_nudge.sh: a deferred, blocked or
-# held bead is left alone, and unrecorded): at the assignee when one holds the
-# bead, else at its gc.routed_to target (the graph.v2 claim shape leaves the
-# assignee empty until a session claims the step). A routed target may be a
-# pool base, whose idle members are nudged. Idempotent: a given (blocker,
-# dependent) pair is nudged at most once. Dedup state lives in
+# still_held): at the assignee when one holds the bead, else at its
+# gc.routed_to target (the graph.v2 claim shape leaves the assignee empty until
+# a session claims the step). A routed target may be a pool base. The nudge
+# goes out once the dependent is claimable and the session idle; until then the
+# pair waits in cascade-nudge-on-blocker-close-pending.json (see
+# work_nudge.sh). Idempotent: a given (blocker, dependent) pair is nudged at
+# most once. Dedup state lives in
 # $GC_PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json, so it is
 # both city- and pack-scoped — multi-city installs never cross-pollinate. A
 # state file that exists but holds no JSON object has lost that record: the
@@ -59,45 +60,15 @@ LOOKBACK="${GC_CASCADE_NUDGE_LOOKBACK:-5m}"
 # Dedup entries older than this are pruned so the state file stays bounded.
 # Must exceed LOOKBACK. Accepts a simple Ns / Nm / Nh duration.
 RETENTION="${GC_CASCADE_NUDGE_RETENTION:-1h}"
+# How long an unsent pair waits before it is dropped.
+PENDING_RETENTION="${GC_CASCADE_NUDGE_PENDING_RETENTION:-24h}"
 
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
 STATE_FILE="$PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json"
+PENDING_PATH="$PACK_STATE_DIR/cascade-nudge-on-blocker-close-pending.json"
 mkdir -p "$PACK_STATE_DIR"
 
-# Build a prefix->rig lookup once. `gc rig list` is queried per bead via
-# prefix_rig below (no associative arrays, for bash 3.2 portability).
-# Best-effort: a single-rig city resolves nothing here and simply runs the
-# bd/gc calls in their default scope.
-RIGS_JSON="$(gc rig list --json 2>/dev/null || true)"
-
-# Resolve a bead id's rig into RIG_ARG1/RIG_ARG2 ("--rig" "<name>"), or
-# leave them empty when the prefix is unknown. Callers expand them with
-# ${RIG_ARG1:+...} so an empty result adds no arguments under `set -u`.
-set_rig_args() {
-    RIG_ARG1=""
-    RIG_ARG2=""
-    RIG_SUSPENDED=""
-    [ -n "$RIGS_JSON" ] || return 0
-    _prefix="${1%%-*}"
-    [ -n "$_prefix" ] && [ "$_prefix" != "$1" ] || return 0
-    # Exclude the HQ entry: `gc rig list` reports the city root as a rig with
-    # an hq=true flag and its own prefix, but it is not a declared rig binding,
-    # so `gc --rig <cityName>` cannot resolve it. Leaving RIG_ARG empty for HQ
-    # beads falls back to default scope, which is where they live.
-    _rig="$(printf '%s' "$RIGS_JSON" \
-        | jq -r --arg p "$_prefix" '(.rigs // [])[] | select(.prefix == $p and (.hq != true)) | .name' 2>/dev/null \
-        | head -1)"
-    if [ -n "$_rig" ]; then
-        RIG_ARG1="--rig"
-        RIG_ARG2="$_rig"
-    fi
-    # A suspended rig is left cold: any bd read restarts its retired proxy.
-    # RIG_SUSPENDED tells the caller to leave the bead until the rig resumes.
-    if [ -n "$_rig" ] && printf '%s' "$RIGS_JSON" \
-        | jq -e --arg r "$_rig" '(.rigs // [])[] | select(.name == $r and .suspended == true)' >/dev/null 2>&1; then
-        RIG_SUSPENDED=1
-    fi
-}
+load_rigs
 
 # still_held reports what still holds dependent $1 once $2, the blocker whose
 # close is being handled, has closed. A `blocks` blocker holds by gc's
@@ -119,8 +90,9 @@ set_rig_args() {
 # ready). A row this read cannot judge holds nothing: an external row (a
 # blocker outside the dependent's store, whose status this read does not
 # have), a row with no status, and $2 read before its close. A read that
-# fails, or that cannot be parsed, proves nothing either: the nudge goes out,
-# as it always has. Uses the dependent's rig args.
+# fails, or that cannot be parsed, proves nothing either: it holds nothing, and
+# the claimable and idle tests (work_nudge.sh) still decide when the nudge goes
+# out. Uses the dependent's rig args.
 still_held() {
     _down="$(gc bd dep list "$1" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} \
             --direction=down --type=blocks --json 2>/dev/null)" || return 0
@@ -147,7 +119,8 @@ BLOCKERS="$(printf '%s\n' "$EVENTS" \
 
 # Load dedup state (object mapping "<blocker>|<dependent>" -> ISO timestamp).
 load_state "$STATE_FILE"
-if [ -z "$BLOCKERS" ]; then
+load_pending "$PENDING_PATH"
+if [ -z "$BLOCKERS" ] && [ "$PENDING" = "{}" ]; then
     # No close in the lookback, so there is no history to record: write the
     # empty object and act on the next close.
     [ -z "$STATE_DAMAGED" ] || save_state "$STATE_FILE"
@@ -155,7 +128,6 @@ if [ -z "$BLOCKERS" ]; then
 fi
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-NUDGED=0
 while IFS= read -r blocker; do
     [ -n "$blocker" ] || continue
 
@@ -191,6 +163,7 @@ while IFS= read -r blocker; do
             state_mark "$key" "$NOW"
             continue
         fi
+        ! pending_has "$key" || continue
         set_rig_args "$dep_id"
         [ -z "$RIG_SUSPENDED" ] || continue
         # A dependent this blocker's own blocked close holds is not
@@ -209,27 +182,17 @@ while IFS= read -r blocker; do
             # blockers again: one dep list per such dependent per run.
             self) continue ;;
         esac
-        # Neither a paused dependent nor one whose claimability is unknown is
-        # recorded, so a later run in the lookback can still nudge it.
-        read_claimable || continue
-        is_claimable "$dep_id" || continue
-        if [ -n "$STATE_DAMAGED" ]; then
+        read_claimable || true
+        if [ -n "$STATE_DAMAGED" ] && is_claimable "$dep_id"; then
             state_mark "$key" "$NOW"
             continue
         fi
         if [ "$dep_kind" = "assignee" ]; then
             msg="blocker $blocker closed — your dependent $dep_id may be unblocked"
-            if gc session nudge ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} "$target" "$msg" >/dev/null 2>&1; then
-                state_mark "$key" "$NOW"
-                NUDGED=$((NUDGED + 1))
-            fi
         else
             msg="blocker $blocker closed — routed dependent $dep_id may be ready to claim"
-            if nudge_routed_target "$target" "$msg"; then
-                state_mark "$key" "$NOW"
-                NUDGED=$((NUDGED + 1))
-            fi
         fi
+        pending_add "$key" "$dep_id" "$dep_kind" "$target" "$msg"
     done <<EOF
 $ROWS
 EOF
@@ -237,17 +200,24 @@ done <<EOF
 $BLOCKERS
 EOF
 
+[ "$PENDING" = "{}" ] || read_claimable || true
 if [ -n "$CLAIMABLE_ERROR" ]; then
-    echo "cascade-nudge-on-blocker-close: $CLAIMABLE_ERROR; unrecorded dependents are retried within the lookback" >&2
+    echo "cascade-nudge-on-blocker-close: $CLAIMABLE_ERROR; unsent pairs wait for a later run" >&2
     order_outcome_set skipped "$CLAIMABLE_ERROR"
-    order_outcome_write
     # A damaged file stays damaged until a run can record what it sees.
-    [ -z "$STATE_DAMAGED" ] || exit 0
+    if [ -n "$STATE_DAMAGED" ]; then
+        order_outcome_write
+        exit 0
+    fi
+else
+    pending_process "$STATE_FILE" "$(duration_to_seconds "$PENDING_RETENTION")"
 fi
 
 # Prune entries older than RETENTION so the state file stays bounded.
 state_prune "$(duration_to_seconds "$RETENTION")"
 save_state "$STATE_FILE"
+save_pending
+order_outcome_write
 
 if [ "$NUDGED" -gt 0 ]; then
     echo "cascade-nudge-on-blocker-close: nudged $NUDGED dependent(s)"

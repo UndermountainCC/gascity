@@ -216,6 +216,8 @@ Resolve with: gc bd close $gate_id"
     # gate as notified, so the next sweep retries.
     if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
         state_mark "$gate_id" "$NOW"
+        # Saved now, so a run the order timeout kills does not mail it again.
+        save_state "$STATE_FILE"
         NOTIFIED=$((NOTIFIED + 1))
     else
         echo "notify-on-human-gate-creation: FAILED to notify addressee '$ADDRESSEE' of human gate $gate_id (will retry next sweep)" >&2

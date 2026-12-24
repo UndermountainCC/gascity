@@ -57,10 +57,15 @@ state_prune() {
         'with_entries(select((now - (.value | fromdateiso8601? // 0)) <= $keep))'
 }
 
-# save_state FILE writes STATE through a temp file and a rename.
-save_state() {
+# save_json FILE CONTENT writes CONTENT through a temp file and a rename.
+save_json() {
     local tmp
     tmp="$(mktemp "$(dirname "$1")/.$(basename "$1" .json).XXXXXX")"
-    printf '%s\n' "$STATE" > "$tmp"
+    printf '%s\n' "$2" > "$tmp"
     mv -f "$tmp" "$1"
+}
+
+# save_state FILE writes STATE.
+save_state() {
+    save_json "$1" "$STATE"
 }
