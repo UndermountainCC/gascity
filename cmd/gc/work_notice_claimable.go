@@ -11,7 +11,6 @@ import (
 
 	"github.com/itchyny/gojq"
 
-	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/readywork"
@@ -92,13 +91,9 @@ func workNoticeSeat(target nudgeTarget, sessFront *session.Store, item queuedNud
 // notices whose bead must not be announced now: those it returns under the
 // reason to withdraw them, and those whose bead it cannot read, which it sends
 // back to the queue for a later pass. The rest is to be delivered.
-func holdBackWorkNotices(target nudgeTarget, sessStore beads.Store, items []queuedNudge, warn io.Writer) ([]queuedNudge, map[string][]queuedNudge) {
+func holdBackWorkNotices(target nudgeTarget, sessFront *session.Store, items []queuedNudge, warn io.Writer) ([]queuedNudge, map[string][]queuedNudge) {
 	if !slices.ContainsFunc(items, func(item queuedNudge) bool { return nudgequeue.IsWorkNotice(item) && item.Work != nil }) {
 		return items, nil
-	}
-	var sessFront *session.Store
-	if sessStore != nil {
-		sessFront = sessionFrontDoor(sessStore)
 	}
 	rows, readErr := workNoticeReadyRows(target.cityPath)
 	kept := make([]queuedNudge, 0, len(items))

@@ -999,7 +999,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if len(rejected) > 0 {
 		_ = recordQueuedNudgeFailureWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now())
 	}
-	candidates, unclaimable := holdBackWorkNotices(target, deliverySessStore, items, stderr)
+	candidates, unclaimable := holdBackWorkNotices(target, sessionFrontDoor(deliverySessStore), items, stderr)
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	blocked = mergeBlockedQueuedNudges(blocked, unclaimable)
 	if err != nil {
@@ -2814,7 +2814,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			bookkeepErr = fmt.Errorf("dead-lettering fence-mismatched nudges: %w", recErr)
 		}
 	}
-	candidates, unclaimable := holdBackWorkNotices(target, deliverySessStore, items, nudgeWarningWriter)
+	candidates, unclaimable := holdBackWorkNotices(target, sessionFrontDoor(deliverySessStore), items, nudgeWarningWriter)
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	blocked = mergeBlockedQueuedNudges(blocked, unclaimable)
 	if err != nil {

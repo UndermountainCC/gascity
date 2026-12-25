@@ -171,7 +171,15 @@ Both work nudges above follow `assets/scripts/work_nudge.sh`.
 and its `hold.until` metadata is absent, empty or past. `hold.until` is a UTC
 timestamp (`2006-01-02T15:04:05Z`); any other value holds the bead, and is
 logged once. A `gc ready` read that fails sends nothing and declares the run
-skipped.
+skipped. The hold rule is `assets/scripts/work_hold.jq`.
+
+A nudge can wait in the queue before it arrives, so `gc` applies the same rule
+again when it delivers a work notice: the bead must still be in `gc ready`,
+pass `work_hold`, and be unassigned or assigned to that session. Otherwise the
+notice is withdrawn and wakes nobody. A notice whose bead cannot be read stays
+queued and is tried again after 30 seconds, until it expires. `gc` evaluates the
+`work_hold.jq` built into it, so a city that overrides the file changes only
+what the orders send.
 
 **Only idle sessions are woken.** A session is skipped while it has been active
 recently or had a nudge delivered recently, and while it reports no activity
@@ -194,9 +202,22 @@ elsewhere, after the pending retention, or when the list outgrows its cap (the
 oldest go first). Dropping a pair that was never sent is logged and declared in
 the run's outcome.
 
+**A queued notice proves only itself.** When a nudge has to be queued, the
+order keeps the notice's id and asks `gc nudge status --notice <id> --json` what
+became of it. Mail and other nudges delivered meanwhile say nothing about it.
+
+| Notice | The pair |
+| ------ | -------- |
+| `delivered`, or withdrawn because a work nudge reached the session after the pair's work was waiting | is sent |
+| `queued` (waiting or being delivered) | waits |
+| `failed`, `expired`, or withdrawn for another reason | is announced again by the next run |
+| withdrawn because another seat holds the bead | is not asked of that session while that seat holds it |
+| `unknown` (no record) | waits until the notice would have expired, then is announced again; the third such loss counts it as sent |
+
 Each run reads the event log, `gc ready`, `gc session list` and `gc rig list`
 at most once each, plus at most `GC_WORK_NUDGE_STATUS_CHECKS` `gc bd show`
-reads to find waiting beads that have finished. The cascade order also reads
+reads to find waiting beads that have finished and one `gc nudge status` read for
+each waiting pair that has a queued notice. The cascade order also reads
 the dependency list of each closed bead and of each new dependent. A delivered
 pair costs one `gc session nudge` per session it wakes.
 
