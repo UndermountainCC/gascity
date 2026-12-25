@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/opjournal/legacyop"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
@@ -3242,6 +3243,8 @@ var sessionKillWaitLease = session.WaitOperatorRuntimeLease
 func newSessionNudgeCmd(stdout, stderr io.Writer) *cobra.Command {
 	var delivery, key string
 	var work, jsonOutput bool
+	var beadID, holdLabels string
+	var since int64
 	cmd := &cobra.Command{
 		Use:   "nudge <id-or-alias> <message...>",
 		Short: "Send a text message to a running session",
@@ -3272,7 +3275,18 @@ cannot be written is refused.`,
 				fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 				return errExit
 			}
-			if runSessionNudge(args, mode, key, work, jsonOutput, stdout, stderr) != 0 {
+			var ref *nudgequeue.WorkRef
+			if beadID != "" {
+				if !work {
+					fmt.Fprintln(stderr, "gc session nudge: --bead needs --work") //nolint:errcheck // best-effort stderr
+					return errExit
+				}
+				ref = &nudgequeue.WorkRef{BeadID: beadID, Since: since}
+				if holdLabels != "" {
+					ref.HoldLabels = strings.Split(holdLabels, ",")
+				}
+			}
+			if runSessionNudge(args, mode, key, work, ref, jsonOutput, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
@@ -3283,6 +3297,9 @@ cannot be written is refused.`,
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "JSON output")
 	cmd.Flags().StringVar(&key, "key", "", sessionNudgeKeyUsage)
 	cmd.Flags().BoolVar(&work, "work", false, "the message only announces waiting work: where it must be queued, at most one such notice waits per session, for at most 10m")
+	cmd.Flags().StringVar(&beadID, "bead", "", "with --work, the bead the notice announces: a queued notice is withdrawn once that bead cannot be claimed")
+	cmd.Flags().StringVar(&holdLabels, "hold-labels", "", "with --bead, comma-separated labels that hold the bead")
+	cmd.Flags().Int64Var(&since, "since", 0, "with --bead, the epoch second the bead started waiting to be announced")
 	return cmd
 }
 
@@ -3627,12 +3644,12 @@ type sessionNudgeJSON struct {
 // journal cannot record, or, when [ops] authoritative lists message, a lane
 // op that cannot be written (resolveSessionNudgeTarget).
 func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, key string, jsonOutput bool, stdout, stderr io.Writer) int {
-	return runSessionNudge(args, delivery, key, false, jsonOutput, stdout, stderr)
+	return runSessionNudge(args, delivery, key, false, nil, jsonOutput, stdout, stderr)
 }
 
 // runSessionNudge is cmdSessionNudge for a message that, with work, only
-// announces waiting work (--work).
-func runSessionNudge(args []string, delivery nudgeDeliveryMode, key string, work, jsonOutput bool, stdout, stderr io.Writer) int {
+// announces waiting work (--work), and ref, which names that work (--bead).
+func runSessionNudge(args []string, delivery nudgeDeliveryMode, key string, work bool, ref *nudgequeue.WorkRef, jsonOutput bool, stdout, stderr io.Writer) int {
 	target := args[0]
 	message := strings.Join(args[1:], " ")
 
@@ -3654,6 +3671,7 @@ func runSessionNudge(args []string, delivery nudgeDeliveryMode, key string, work
 		return 1
 	}
 	targetInfo.workNotice = work
+	targetInfo.workRef = ref
 	return deliverSessionNudge(targetInfo, message, delivery, key, jsonOutput, stdout, stderr)
 }
 

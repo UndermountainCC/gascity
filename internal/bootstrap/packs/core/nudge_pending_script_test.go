@@ -433,3 +433,79 @@ func TestOrdersDoNotRepeatSendsAfterAKill(t *testing.T) {
 		})
 	}
 }
+
+// queuedNotice is gc's answer for a work nudge it queued as notice n1, given up
+// expiresIn from now.
+func queuedNotice(expiresIn time.Duration) string {
+	return `{"work_notice":{"id":"n1","added":true,"expires_at":"` +
+		time.Now().Add(expiresIn).UTC().Format(time.RFC3339) + `"}}`
+}
+
+func noticeStatus(state, reason string) string {
+	return `{"notices":[{"id":"n1","state":"` + state + `","reason":"` + reason + `"}]}`
+}
+
+// A queued notice gc knows nothing about is waited for until it would have
+// expired. Then the pair is sent again, and the third such loss gives it up.
+func TestWorkNudgesBoundANoticeWithNoOutcome(t *testing.T) {
+	forEachWorkNudge(t, func(_ *testing.T, f *orderFake, w workNudge) {
+		w.arrange(f, "worker-1")
+		f.answer("ready", readyList("ga-dep"))
+		f.answer("notice", queuedNotice(time.Hour))
+		f.run(w.script)
+		w.quiet(f)
+		f.run(w.script)
+		f.wantNudges(1)
+
+		f = newOrderFake(t)
+		w.arrange(f, "worker-1")
+		f.answer("ready", readyList("ga-dep"))
+		f.answer("notice", queuedNotice(-time.Second))
+		f.run(w.script)
+		w.quiet(f)
+		f.run(w.script)
+		f.run(w.script)
+		f.wantNudges(3)
+		f.wantPending(w.pendingFile, w.pairKey("worker-1"), true)
+		f.run(w.script)
+		f.wantNudges(3)
+		f.wantRecorded(w.stateFile, w.pairKey("worker-1"), true)
+		f.wantPending(w.pendingFile, w.pairKey("worker-1"), false)
+	})
+}
+
+// Only the notice's own outcome proves its pair was announced.
+func TestWorkNudgesSettleAPairByItsNotice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status       string
+		sent, resent bool
+	}{
+		"delivered":         {noticeStatus("delivered", ""), true, false},
+		"already announced": {noticeStatus("failed", "work-already-announced"), true, false},
+		"still queued":      {noticeStatus("queued", ""), false, true},
+		"announced before":  {noticeStatus("failed", "work-announced-before-notice"), false, true},
+		"not claimable":     {noticeStatus("failed", "work-not-claimable"), false, true},
+		"failed":            {noticeStatus("failed", "boom"), false, true},
+		"expired":           {noticeStatus("expired", "expired"), false, true},
+		"superseded":        {noticeStatus("superseded", ""), false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachWorkNudge(t, func(_ *testing.T, f *orderFake, w workNudge) {
+				w.arrange(f, "worker-1")
+				f.answer("ready", readyList("ga-dep"))
+				f.answer("notice", queuedNotice(time.Hour))
+				f.run(w.script)
+				f.answer("notice-status", tc.status)
+				w.quiet(f)
+				f.run(w.script)
+				want := 1
+				if tc.resent {
+					want = 2
+				}
+				f.wantNudges(want)
+				f.wantRecorded(w.stateFile, w.pairKey("worker-1"), tc.sent)
+				f.wantPending(w.pendingFile, w.pairKey("worker-1"), !tc.sent)
+			})
+		})
+	}
+}

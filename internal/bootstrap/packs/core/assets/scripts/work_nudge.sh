@@ -18,8 +18,15 @@
 #
 # A session whose nudges are queued rather than typed answers with a work
 # notice (gc session nudge --work). Its pair is not sent yet: it waits in the
-# pending file with the notice until the session records a delivery, and is
-# sent again if the notice expires or gc reports that another one waits instead.
+# pending file with the notice's id until gc says what became of that notice
+# (gc nudge status --notice). Only the notice proves the pair was announced:
+# delivered, or withdrawn because a work nudge came while the pair waited. A
+# notice still queued is waited for. One that failed, expired or was withdrawn
+# for anything else is dropped, and the pair is sent again. One gc knows nothing
+# about is waited for until it would have expired, then dropped; the third such
+# loss gives the pair up as sent. gc withdraws a queued notice whose bead stops
+# being claimable; a member told the bead is another seat's is not asked again
+# while that seat holds it.
 #
 # A pair that cannot be sent yet waits in the order's pending file and is
 # retested by each later run of the order, whether or not the bead emits
@@ -35,11 +42,11 @@ WORK_NUDGE_COOLDOWN="${GC_WORK_NUDGE_COOLDOWN:-3m}"
 WORK_NUDGE_PENDING_MAX="${GC_WORK_NUDGE_PENDING_MAX:-100}"
 WORK_NUDGE_STATUS_CHECKS="${GC_WORK_NUDGE_STATUS_CHECKS:-10}"
 
-# jq: the epoch seconds of a UTC timestamp, null for anything else.
-WORK_NUDGE_JQ_UTC='def utc_epoch:
-    if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+]00:00)$")
-    then (.[0:19] + "Z") | (try fromdateiso8601 catch null)
-    else null end;'
+# jq: utc_epoch and work_hold, which gc also evaluates when it delivers a
+# queued work notice.
+WORK_NUDGE_JQ_LIB="$(cat "$(dirname "${BASH_SOURCE[0]}")/work_hold.jq")"
+# The unknown outcomes a pair survives before it counts as sent.
+WORK_NUDGE_UNKNOWN_MAX=3
 
 # One row per bead gc ready lists, once read_claimable has succeeded:
 # id, free|held|badhold, gc.routed_to, assignee ("-" when unset).
@@ -60,10 +67,16 @@ WOKEN=" "
 NUDGED=0
 # The queued notices of the pair being sent: member -> {id, at, expires}.
 NOTICES='{}'
+# The pair being sent: its bead, the epoch second it started waiting, the
+# bead's assignee ("-" when unset) and the members not to ask for it.
+PAIR_BEAD=""
+PAIR_SINCE=0
+PAIR_ASSIGNEE="-"
+PAIR_REFUSED=" "
 RIGS_JSON=""
 RIGS_READ=""
 # Pairs waiting to be sent: key -> {bead, kind, target, message, since,
-# checked, warned}.
+# checked, warned, notices, unknown, refused}.
 PENDING='{}'
 PENDING_FILE=""
 
@@ -129,18 +142,12 @@ read_claimable() {
         return 1
     fi
     if ! printf '%s' "$listing" | json_is array ||
-        ! READY_ROWS="$(printf '%s' "$listing" | jq -r --arg holds "$WORK_NUDGE_HOLD_LABELS" "$WORK_NUDGE_JQ_UTC"'
+        ! READY_ROWS="$(printf '%s' "$listing" | jq -r --arg holds "$WORK_NUDGE_HOLD_LABELS" "$WORK_NUDGE_JQ_LIB"'
             def field: ((strings | select(. != "")) // "-");
             ($holds | split(",")) as $holds
             | .[]
+            | work_hold($holds) as $hold
             | (.metadata // {}) as $m
-            | $m["hold.until"] as $raw
-            | (if $raw == null or $raw == "" then "free"
-               else ($raw | utc_epoch) as $until
-                    | if $until == null then "badhold" elif $until > now then "held" else "free" end
-               end) as $timed
-            | (if $timed == "free" and ((.labels // []) | any(.[]; . as $l | any($holds[]; . == $l)))
-               then "held" else $timed end) as $hold
             | [.id, $hold, ($m["gc.routed_to"] | field), (.assignee | field)]
             | @tsv')"; then
         READY_ROWS=""
@@ -188,7 +195,7 @@ read_sessions() {
         ! printf '%s' "$listing" | json_is object ||
         ! SESSIONS="$(printf '%s' "$listing" | jq -r \
             --argjson quiet "$(duration_to_seconds "$WORK_NUDGE_IDLE_AFTER")" \
-            --argjson cooldown "$(duration_to_seconds "$WORK_NUDGE_COOLDOWN")" "$WORK_NUDGE_JQ_UTC"'
+            --argjson cooldown "$(duration_to_seconds "$WORK_NUDGE_COOLDOWN")" "$WORK_NUDGE_JQ_LIB"'
             def field: ((strings | select(. != "")) // "-");
             (.sessions // [])[]
             | (.last_active | utc_epoch) as $active
@@ -232,8 +239,9 @@ send_nudge() {
     local out notice at
     at="$(date -u +%s)"
     # exec: gc is the script's own child, as when its output is not read.
-    out="$(exec gc session nudge "$@" --work --json 2>/dev/null)" || return 1
-    notice="$(printf '%s' "$out" | jq -c "$WORK_NUDGE_JQ_UTC"'
+    out="$(exec gc session nudge "$@" --work --bead "$PAIR_BEAD" --since "$PAIR_SINCE" \
+        --hold-labels "$WORK_NUDGE_HOLD_LABELS" --json 2>/dev/null)" || return 1
+    notice="$(printf '%s' "$out" | jq -c "$WORK_NUDGE_JQ_LIB"'
         .work_notice? // empty | {id, added, expires: ((.expires_at | utc_epoch) // 0)}' 2>/dev/null)" || notice=""
     [ -n "$notice" ] || return 0
     NOTICES="$(printf '%s' "$NOTICES" | jq -c --arg m "$member" --argjson at "$at" --argjson n "$notice" '
@@ -243,16 +251,48 @@ send_nudge() {
     return 2
 }
 
-# notice_delivered succeeds when a member of NOTICES has had a nudge delivered
-# since its notice was queued.
-notice_delivered() {
-    local member at
-    while IFS=$'\t' read -r member at; do
-        [ -n "$member" ] || continue
-        awk -F'\t' -v m="$member" -v at="$at" \
-            '($2 == m || $3 == m || $4 == m || $5 == m || $6 == m) && $7 + 0 >= at + 0 { found = 1 } END { exit !found }' \
-            <<<"$SESSIONS" && return 0
-    done <<<"$(printf '%s' "$NOTICES" | jq -r 'to_entries[] | [.key, .value.at] | @tsv')"
+# settle_notices UNKNOWN asks gc what became of the NOTICES of a pair that has
+# lost UNKNOWN of them without an outcome, and sets SETTLED:
+#   sent     a notice announced the pair;
+#   unknown  one of NOTICES has no outcome yet and could still be delivered;
+#   send     otherwise: NOTICES keeps those still queued.
+# It sets SETTLED_UNKNOWN to the pair's new loss count and adds to
+# PAIR_REFUSED, printed as SETTLED_REFUSED, the members whose notice was
+# withdrawn because another seat holds the bead.
+settle_notices() {
+    local unknown="$1" id report result
+    local args=()
+    while IFS= read -r id; do
+        [ -z "$id" ] || args+=(--notice "$id")
+    done <<<"$(printf '%s' "$NOTICES" | jq -r '.[].id')"
+    report="$(gc nudge status "${args[@]}" --json 2>/dev/null)" || report=""
+    printf '%s' "$report" | json_is object || report='{}'
+    result="$(jq -cn --argjson notices "$NOTICES" --argjson report "$report" \
+        --argjson unknown "$unknown" --argjson max "$WORK_NUDGE_UNKNOWN_MAX" '
+        (($report.notices // []) | map({key: .id, value: .}) | from_entries) as $by
+        | reduce ($notices | to_entries[]) as $e
+            ({keep: {}, sent: false, waits: false, lost: false, elsewhere: []};
+             ($by[$e.value.id] // {state: "unknown"}) as $s
+             | if $s.state == "delivered" or $s.reason == "work-already-announced" then .sent = true
+               elif $s.state == "queued" then .keep[$e.key] = $e.value
+               elif $s.state == "unknown" then
+                   if $e.value.expires > now then .keep[$e.key] = $e.value | .waits = true
+                   else .lost = true end
+               elif $s.reason == "work-claimed-elsewhere" then .elsewhere += [$e.key]
+               else . end)
+        | .unknown = $unknown + (if .lost then 1 else 0 end)
+        | .settled = (if .sent or .unknown >= $max then "sent" elif .waits then "unknown" else "send" end)')"
+    SETTLED="$(printf '%s' "$result" | jq -r '.settled')"
+    SETTLED_UNKNOWN="$(printf '%s' "$result" | jq -r '.unknown')"
+    SETTLED_REFUSED="$(printf '%s' "$result" | jq -r '.elsewhere[]')"
+    NOTICES="$(printf '%s' "$result" | jq -c '.keep')"
+}
+
+# is_refused MEMBER: the member was told the pair's bead is another seat's.
+is_refused() {
+    case "$PAIR_REFUSED" in
+        *" $1 "*) return 0 ;;
+    esac
     return 1
 }
 
@@ -279,6 +319,7 @@ nudge_work_target() {
             while IFS=$'\t' read -r state member; do
                 [ "$state" = "idle" ] || continue
                 ! was_woken "$member" || continue
+                ! is_refused "$member" || continue
                 [ -z "$noticed" ] || grep -Fxq -- "$member" <<<"$noticed" || continue
                 rc=0
                 send_nudge "$member" "$member" "$message" || rc=$?
@@ -294,6 +335,7 @@ nudge_work_target() {
         [ -n "$rows" ] || rows="$(session_rows template "$target")"
     fi
     ! was_woken "$target" || return 1
+    ! is_refused "$target" || return 1
     if [ -n "$rows" ]; then
         while IFS=$'\t' read -r state member; do
             [ "$state" = "idle" ] || return 1
@@ -371,16 +413,17 @@ pending_lose() {
 # each send, so a run the order timeout kills does not repeat it.
 pending_process() {
     local state_file="$1" retention="$2"
-    local rows key bead kind target expired warned message before sent
+    local rows key bead kind target expired warned since unknown message saved before sent member
     rows="$(printf '%s' "$PENDING" | jq -r --argjson keep "$retention" '
         to_entries | sort_by(.value.since, .key)[]
         | [.key, .value.bead, .value.kind, .value.target,
            (if now - .value.since > $keep then "1" else "0" end),
-           (if .value.warned then "1" else "0" end), .value.message]
+           (if .value.warned then "1" else "0" end),
+           (.value.since | floor), (.value.unknown // 0), .value.message]
         | @tsv')"
     [ -n "$rows" ] || return 0
     load_rigs
-    while IFS=$'\t' read -r key bead kind target expired warned message; do
+    while IFS=$'\t' read -r key bead kind target expired warned since unknown message; do
         if state_has "$key"; then
             pending_drop "$key"
             continue
@@ -404,17 +447,35 @@ pending_process() {
             pending_drop "$key"
             continue
         fi
+        saved="$PENDING"
         before="$(printf '%s' "$PENDING" | jq -c --arg k "$key" '.[$k].notices // {}')"
         NOTICES="$before"
-        sent=""
-        if [ "$NOTICES" != "{}" ] && read_sessions; then
-            if notice_delivered; then
-                sent=1
-            else
-                NOTICES="$(printf '%s' "$NOTICES" | jq -c 'with_entries(select(.value.expires > now))')"
+        PAIR_BEAD="$bead"
+        PAIR_SINCE="$since"
+        PAIR_ASSIGNEE="$(awk -F'\t' -v id="$bead" '$1 == id { print $4; exit }' <<<"$READY_ROWS")"
+        # A refusal stands while the seat that holds the bead still does.
+        PAIR_REFUSED=" $(printf '%s' "$PENDING" | jq -r --arg k "$key" --arg a "$PAIR_ASSIGNEE" \
+            '[.[$k].refused // {} | to_entries[] | select(.value == $a) | .key] | join(" ")') "
+        SETTLED=send
+        if [ "$NOTICES" != "{}" ]; then
+            settle_notices "$unknown"
+            if [ "$SETTLED_UNKNOWN" != "$unknown" ]; then
+                pending_edit --arg k "$key" --argjson n "$SETTLED_UNKNOWN" '.[$k].unknown = $n'
+                if [ "$SETTLED_UNKNOWN" -ge "$WORK_NUDGE_UNKNOWN_MAX" ]; then
+                    echo "work_nudge: $key counts as sent: gc lost track of $SETTLED_UNKNOWN notices for it" >&2
+                    order_outcome_scope_skipped "$key" "counted as sent: $SETTLED_UNKNOWN notices with no outcome"
+                fi
             fi
+            while IFS= read -r member; do
+                [ -n "$member" ] && [ "$PAIR_ASSIGNEE" != "-" ] || continue
+                PAIR_REFUSED="$PAIR_REFUSED$member "
+                pending_edit --arg k "$key" --arg m "$member" --arg a "$PAIR_ASSIGNEE" '.[$k].refused[$m] = $a'
+            done <<<"$SETTLED_REFUSED"
         fi
-        if [ -z "$sent" ]; then
+        sent=""
+        if [ "$SETTLED" = "sent" ]; then
+            sent=1
+        elif [ "$SETTLED" = "send" ]; then
             if [ "$kind" = "assignee" ]; then
                 ! nudge_work_target assignee "$target" "$message" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} || sent=1
             else
@@ -423,10 +484,9 @@ pending_process() {
         fi
         if [ -z "$sent" ]; then
             # Saved at once, so a run the order timeout kills still knows them.
-            if [ "$NOTICES" != "$before" ]; then
+            [ "$NOTICES" = "$before" ] ||
                 pending_edit --arg k "$key" --argjson n "$NOTICES" '.[$k].notices = $n'
-                save_pending
-            fi
+            [ "$PENDING" = "$saved" ] || save_pending
             continue
         fi
         state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

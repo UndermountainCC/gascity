@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -111,6 +112,19 @@ func ensureQueuedNudgeBead(store beads.NudgesStore, item queuedNudge) (string, b
 
 func markQueuedNudgeTerminal(store beads.NudgesStore, item queuedNudge, state, reason, commitBoundary string, now time.Time) error {
 	return nudgeFrontDoor(store).Terminalize(item, state, reason, commitBoundary, now)
+}
+
+// terminalStateForDeadQueuedNudge is the terminal state code of a dead-lettered
+// item that carries none of its own.
+func terminalStateForDeadQueuedNudge(item queuedNudge) string {
+	switch strings.TrimSpace(item.LastError) {
+	case "expired":
+		return "expired"
+	case "superseded":
+		return "superseded"
+	default:
+		return "failed"
+	}
 }
 
 func formatOptionalTime(ts time.Time) string {

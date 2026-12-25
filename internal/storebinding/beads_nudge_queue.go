@@ -78,6 +78,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -189,6 +190,8 @@ const (
 	// batch's membership read is indexed on it. It is written by the batch
 	// claim's guarded write and cleared by a definitive rejection.
 	nudgeMetaDeliveryBatch = "delivery_batch"
+	// nudgeMetaWork is the JSON of a work notice's nudgequeue.WorkRef.
+	nudgeMetaWork = "work"
 )
 
 // ErrBeadsNudgeQueueCorrupt reports a queue bead that cannot be projected back
@@ -1459,6 +1462,13 @@ func decodeNudgeQueueBead(record beads.Bead, now time.Time) (nudgeQueueEntry, er
 		}
 		item.Attempts = attempts
 	}
+	if raw := record.Metadata[nudgeMetaWork]; raw != "" {
+		var work nudgequeue.WorkRef
+		if err := json.Unmarshal([]byte(raw), &work); err != nil {
+			return nudgeQueueEntry{}, fmt.Errorf("%w: bead %q field %s: %w", ErrBeadsNudgeQueueCorrupt, record.ID, nudgeMetaWork, err)
+		}
+		item.Work = &work
+	}
 
 	state := record.Metadata[nudgeMetaQueueState]
 	if state == "" {
@@ -1506,6 +1516,11 @@ func encodeNudgeItem(item nudgequeue.Item, state string, extra map[string]string
 	if item.Reference != nil {
 		optional[nudgeMetaRefKind] = item.Reference.Kind
 		optional[nudgeMetaRefID] = item.Reference.ID
+	}
+	if item.Work != nil {
+		if raw, err := json.Marshal(item.Work); err == nil {
+			optional[nudgeMetaWork] = string(raw)
+		}
 	}
 	for key, value := range optional {
 		if value != "" {

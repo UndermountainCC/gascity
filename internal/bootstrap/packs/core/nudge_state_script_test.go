@@ -80,8 +80,9 @@ ready)
 session)
     case "$2" in
     list) [ ! -e "$D/sessions.fail" ] || exit 1; answer sessions '{"sessions":[]}' ;;
-    nudge) send ;;
+    nudge) send; answer notice '' ;;
     esac ;;
+nudge) answer notice-status '{}' ;;
 mail) send ;;
 bd)
     case "$2" in

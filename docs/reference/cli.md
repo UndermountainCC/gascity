@@ -3188,6 +3188,11 @@ prints the failure record instead of a partial result.
 
 Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.
 
+With --notice it reports instead what became of the named queued nudges, one
+state each: queued (waiting or being delivered), delivered, failed, expired,
+superseded, or unknown when neither the queue nor the nudge's record says. No
+session is needed.
+
 ```
 gc nudge status [session] [flags]
 ```
@@ -3195,6 +3200,7 @@ gc nudge status [session] [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | Output as JSON |
+| `--notice` | stringArray |  | report what became of the queued nudge with this ID (repeatable) |
 
 ## gc order
 
@@ -4993,9 +4999,12 @@ gc session nudge <id-or-alias> <message...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--bead` | string |  | with --work, the bead the notice announces: a queued notice is withdrawn once that bead cannot be claimed |
 | `--delivery` | string | `wait-idle` | delivery mode: immediate, wait-idle, or queue |
+| `--hold-labels` | string |  | with --bead, comma-separated labels that hold the bead |
 | `--json` | bool |  | JSON output |
 | `--key` | string |  | idempotency key: while the op journal records this command (its [ops] content gate is auto or require, or [ops] authoritative lists message), rerunning with the same key reports the first run's outcome instead of acting again, except across a change to whether [ops] authoritative lists message, which refuses the rerun as a different request; ignored otherwise (default: a new key each run) |
+| `--since` | int64 |  | with --bead, the epoch second the bead started waiting to be announced |
 | `--work` | bool |  | the message only announces waiting work: where it must be queued, at most one such notice waits per session, for at most 10m |
 
 ## gc session peek

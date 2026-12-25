@@ -7,6 +7,21 @@ import "time"
 // delivered around the time it was queued makes it redundant.
 const ReferenceKindWorkNotice = "work-notice"
 
+// WorkRef names the work a work notice announces, so that delivery can
+// withdraw the notice once that work cannot be claimed.
+type WorkRef struct {
+	// BeadID is the announced work bead.
+	BeadID string `json:"bead_id"`
+	// HoldLabels are the labels the sender treats as holding a bead.
+	HoldLabels []string `json:"hold_labels,omitempty"`
+	// Since is the epoch second from which the sender had the work waiting to
+	// be announced: a work nudge delivered after it announced this work.
+	Since int64 `json:"since,omitempty"`
+	// SeenWorkNudgeAt is the session's last delivered work nudge as recorded
+	// when the notice was queued. It orders a nudge of the Since second.
+	SeenWorkNudgeAt string `json:"seen_work_nudge_at,omitempty"`
+}
+
 // WorkNoticeTTL bounds how long a work notice waits. An idle session's poller
 // delivers within seconds, so one still queued after this long is dead-lettered
 // as expired and the work can be announced again, instead of the queue's

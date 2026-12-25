@@ -169,44 +169,7 @@ func cmdReady(flags readyFlags, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if rows, ok := readyThroughController(cityPath, flags.query, stderr); ok {
-		if flags.untilUnblocked {
-			// The controller answers the whole window with every row resolved, and
-			// its cut is the in-process read's answer. A row past the cut that cannot
-			// be resolved fails the controller's read instead, and the in-process
-			// read below answers.
-			rows = readywork.CutUntilUnblocked(rows)
-		}
-		if err := writeJSON(stdout, rows); err != nil {
-			fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		}
-		return 0
-	}
-	cfg, err := loadCityConfig(cityPath, stderr)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	cityStore, err := openCityStoreAtWithConfig(cityPath, cfg)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	rigStores, err := readyRigLegStores(cfg, cityPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	legs, err := readyFederationLegs(cityPath, loadedCityName(cfg, cityPath), cfg, cityStore, rigStores)
-	if err != nil {
-		// A refused city: the plan carries the refusal that names the remedy, and
-		// a work-only answer here is a short array indistinguishable from "no
-		// work" for every work query this reader backs.
-		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	rows, err := flags.read(legs)
+	rows, err := readCityReadyRows(cityPath, flags, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc ready: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -216,6 +179,41 @@ func cmdReady(flags readyFlags, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// readCityReadyRows answers flags over every store of the city at cityPath,
+// through its controller when that one answers: what `gc ready` prints.
+func readCityReadyRows(cityPath string, flags readyFlags, stderr io.Writer) ([]readywork.ReadyBead, error) {
+	if rows, ok := readyThroughController(cityPath, flags.query, stderr); ok {
+		if flags.untilUnblocked {
+			// The controller answers the whole window with every row resolved, and
+			// its cut is the in-process read's answer. A row past the cut that cannot
+			// be resolved fails the controller's read instead, and the in-process
+			// read below answers.
+			rows = readywork.CutUntilUnblocked(rows)
+		}
+		return rows, nil
+	}
+	cfg, err := loadCityConfig(cityPath, stderr)
+	if err != nil {
+		return nil, err
+	}
+	cityStore, err := openCityStoreAtWithConfig(cityPath, cfg)
+	if err != nil {
+		return nil, err
+	}
+	rigStores, err := readyRigLegStores(cfg, cityPath)
+	if err != nil {
+		return nil, err
+	}
+	legs, err := readyFederationLegs(cityPath, loadedCityName(cfg, cityPath), cfg, cityStore, rigStores)
+	if err != nil {
+		// A refused city: the plan carries the refusal that names the remedy, and
+		// a work-only answer here is a short array indistinguishable from "no
+		// work" for every work query this reader backs.
+		return nil, err
+	}
+	return flags.read(legs)
 }
 
 // readyAPITimeout bounds how long `gc ready` waits for the controller before it

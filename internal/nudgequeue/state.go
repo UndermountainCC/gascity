@@ -62,6 +62,9 @@ type Item struct {
 	// set when the queue commits the item's exit (a dead letter, an ack). The
 	// shadow write happens after the queue lock is released.
 	Shadow *ShadowDebt `json:"shadow,omitempty"`
+	// Work is the work a work notice announces. It is nil for every other
+	// item, and for a work notice whose sender did not name a bead.
+	Work *WorkRef `json:"work,omitempty"`
 }
 
 // ShadowDebt is the terminal record an item's gc:nudge shadow bead owes: the

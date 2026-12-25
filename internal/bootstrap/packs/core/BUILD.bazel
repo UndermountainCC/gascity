@@ -75,6 +75,7 @@ go_library(
         "orders/binding-snapshot.toml",
         "assets/scripts/state_lib.sh",
         "assets/scripts/work_nudge.sh",
+        "assets/scripts/work_hold.jq",
     ],
     importpath = "github.com/gastownhall/gascity/internal/bootstrap/packs/core",
     visibility = ["//:__subpackages__"],

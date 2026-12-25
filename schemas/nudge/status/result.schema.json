@@ -72,6 +72,35 @@
       "items": {
         "$ref": "#/$defs/nudge"
       }
+    },
+    "notices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "delivered",
+              "failed",
+              "expired",
+              "superseded",
+              "unknown"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
     }
   },
   "$defs": {
@@ -153,6 +182,30 @@
         "dead_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "work": {
+          "type": "object",
+          "required": [
+            "bead_id"
+          ],
+          "properties": {
+            "bead_id": {
+              "type": "string"
+            },
+            "hold_labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "since": {
+              "type": "integer"
+            },
+            "seen_work_nudge_at": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": true
         }
       },
       "additionalProperties": true

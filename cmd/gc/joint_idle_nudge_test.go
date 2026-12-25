@@ -68,8 +68,8 @@ case "$1 $2" in
 "session list")
     [ "$*" = "session list --json --state active" ] || { echo "unstubbed: $*" >> "$D/unstubbed"; exit 99; }
     cat "$D/sessions" ;;
-"session nudge")
-    printf '%s\t%s\n' "$3" "$4" >> "$D/nudges"
+"session nudge" | "nudge status")
+    [ "$2" = "status" ] || printf '%s\t%s\n' "$3" "$4" >> "$D/nudges"
     if [ -f "$D/live" ]; then
         printf '%s\n' "$@" > "$D/request.tmp" && mv -f "$D/request.tmp" "$D/request"
         while [ ! -f "$D/reply" ]; do sleep 0.02; done
@@ -94,7 +94,7 @@ type jointNudgeCity struct {
 	now        time.Time // dispatcher clock
 	fired      int       // order script runs
 	replayed   int       // script nudges replayed through gc session nudge
-	live       bool      // the stub's `session nudge` runs the real command
+	live       bool      // the stub's nudge commands run the real ones
 }
 
 // newJointNudgeCity builds a file-store city with one pool agent "worker" on a
@@ -381,8 +381,8 @@ func (j *jointNudgeCity) dispatch() {
 	}
 }
 
-// serveNudge answers a script's waiting `gc session nudge` with what the real
-// command prints for the arguments the script used.
+// serveNudge answers a script's waiting `gc session nudge` or `gc nudge status`
+// with what the real command prints for the arguments the script used.
 func (j *jointNudgeCity) serveNudge() {
 	j.t.Helper()
 	request := filepath.Join(j.answers, "request")
@@ -466,6 +466,17 @@ func jointBeadEvent(t *testing.T, typ string, b beads.Bead) events.Event {
 		t.Fatal(err)
 	}
 	return events.Event{Type: typ, Actor: "test", Subject: b.ID, Payload: payload}
+}
+
+// storeReadyBead also stores a bead the stub's `ready` answer lists, where a
+// queued notice for it is delivered by the real code, which reads the store. A
+// live nudge never reads it, and a stored bead assigned to the seat would hold
+// back the controller's own nudge.
+func (j *jointNudgeCity) storeReadyBead(b beads.Bead) {
+	j.t.Helper()
+	if j.live {
+		j.fixtureBead(b)
+	}
 }
 
 // jointAnnouncement is one way an order learns of work for the seat.
@@ -569,6 +580,7 @@ func jointAnnouncements(t *testing.T) map[string]jointAnnouncement {
 			}
 			j.answer("up-"+jointBlocker, string(rows))
 			j.answer("ready", string(rows))
+			j.storeReadyBead(dep)
 			return jointBeadEvent(t, events.BeadClosed, beads.Bead{ID: jointBlocker, Status: "closed"})
 		}
 	}
@@ -579,6 +591,7 @@ func jointAnnouncements(t *testing.T) map[string]jointAnnouncement {
 			t.Fatal(err)
 		}
 		j.answer("ready", string(rows))
+		j.storeReadyBead(b)
 		return jointBeadEvent(t, events.BeadUpdated, b)
 	}
 	return map[string]jointAnnouncement{
@@ -1024,6 +1037,7 @@ func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
 			j.t.Fatal(err)
 		}
 		for _, pair := range pending {
+			pair["since"] = pair["since"].(float64) - d.Seconds()
 			notices, _ := pair["notices"].(map[string]any)
 			for _, raw := range notices {
 				notice := raw.(map[string]any)
@@ -1286,6 +1300,7 @@ func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
 					t.Fatal(err)
 				}
 				j.answer("ready", string(rows))
+				j.storeReadyBead(b)
 				j.fire(seat, jointBeadEvent(t, events.BeadUpdated, b))
 				j.wantScriptNudges(2, seat)
 			}
