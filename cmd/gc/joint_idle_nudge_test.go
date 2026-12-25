@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +23,10 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // Joint checks of the two paths that nudge an idle seat: the controller's
@@ -32,7 +36,9 @@ import (
 // the Go code writes it, the real `gc session list --json` prints it, and the
 // real pack scripts, fired by the real order dispatcher, parse it. A script's
 // own `gc session nudge` is recorded by a stub gc and then replayed with its
-// exact arguments through the real command.
+// exact arguments through the real command. A city made with
+// newQueuedJointNudgeCity runs that command while the script waits instead,
+// so the script reads its real answer.
 //
 // The scripts' gc is a stub: it answers `events` from the recorded events and
 // `session list` from bytes the real command printed just before the run, and
@@ -61,7 +67,16 @@ case "$1 $2" in
 "session list")
     [ "$*" = "session list --json --state active" ] || { echo "unstubbed: $*" >> "$D/unstubbed"; exit 99; }
     cat "$D/sessions" ;;
-"session nudge") printf '%s\t%s\n' "$3" "$4" >> "$D/nudges" ;;
+"session nudge")
+    printf '%s\t%s\n' "$3" "$4" >> "$D/nudges"
+    if [ -f "$D/live" ]; then
+        printf '%s\n' "$@" > "$D/request.tmp" && mv -f "$D/request.tmp" "$D/request"
+        while [ ! -f "$D/reply" ]; do sleep 0.02; done
+        cat "$D/reply"
+        rc=$(cat "$D/reply.rc")
+        rm -f "$D/reply" "$D/reply.rc"
+        exit "$rc"
+    fi ;;
 "bd dep") case "$*" in *direction=down*) echo '[]' ;; *) answer "up-$4" '[]' ;; esac ;;
 "bd show") answer "show-$3" '[{"id":"'"$3"'","status":"open"}]' ;;
 *) echo "unstubbed: $*" >> "$D/unstubbed"; exit 99 ;;
@@ -78,6 +93,7 @@ type jointNudgeCity struct {
 	now        time.Time // dispatcher clock
 	fired      int       // order script runs
 	replayed   int       // script nudges replayed through gc session nudge
+	live       bool      // the stub's `session nudge` runs the real command
 }
 
 // newJointNudgeCity builds a file-store city with one pool agent "worker" on a
@@ -324,11 +340,122 @@ func (j *jointNudgeCity) fire(seat beads.Bead, evs ...events.Event) {
 	j.dispatch()
 }
 
+// fireListed is fire for one event, on a session list taken earlier: what an
+// order reads when a delivery lands after it listed the sessions.
+func (j *jointNudgeCity) fireListed(doc string, ev events.Event) {
+	j.t.Helper()
+	j.eventLog.Record(ev)
+	recorded, err := j.eventLog.List(events.Filter{})
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	line, err := json.Marshal(recorded[len(recorded)-1])
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	j.answer("events", string(line)+"\n")
+	j.answer("closed-events", "")
+	j.answer("sessions", doc)
+	j.dispatch()
+}
+
 func (j *jointNudgeCity) dispatch() {
 	j.t.Helper()
 	j.now = j.now.Add(10 * time.Second)
-	j.dispatcher.dispatch(context.Background(), j.cityPath, j.now)
-	j.dispatcher.drain(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		j.dispatcher.dispatch(context.Background(), j.cityPath, j.now)
+		j.dispatcher.drain(context.Background())
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case <-time.After(10 * time.Millisecond):
+			if j.live {
+				j.serveNudge()
+			}
+		}
+	}
+}
+
+// serveNudge answers a script's waiting `gc session nudge` with what the real
+// command prints for the arguments the script used.
+func (j *jointNudgeCity) serveNudge() {
+	j.t.Helper()
+	request := filepath.Join(j.answers, "request")
+	data, err := os.ReadFile(request)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	if err := os.Remove(request); err != nil {
+		j.t.Fatal(err)
+	}
+	args := append([]string{"--city", j.cityPath}, strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")...)
+	var stdout, stderr bytes.Buffer
+	clearBuiltinImportWarningCache()
+	code := run(args, &stdout, &stderr)
+	if code != 0 {
+		j.t.Errorf("gc %q = %d\n%s", args, code, stderr.String())
+	}
+	j.answer("reply.rc", strconv.Itoa(code))
+	j.answer("reply.tmp", stdout.String())
+	if err := os.Rename(filepath.Join(j.answers, "reply.tmp"), filepath.Join(j.answers, "reply")); err != nil {
+		j.t.Fatal(err)
+	}
+}
+
+// newQueuedJointNudgeCity is a city whose seat's nudges are queued, never
+// typed by the command that asks for them.
+func newQueuedJointNudgeCity(t *testing.T) *jointNudgeCity {
+	t.Helper()
+	j := newJointNudgeCity(t, "local", "codex")
+	j.live = true
+	j.answer("live", "")
+	return j
+}
+
+// queued is the nudges waiting in the city's queue, claimed or not.
+func (j *jointNudgeCity) queued() []queuedNudge {
+	j.t.Helper()
+	state, err := openNudgeQueue(j.cityPath, beads.NudgesStore{}).Queue.Snapshot()
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	return append(append([]queuedNudge(nil), state.Pending...), state.InFlight...)
+}
+
+func (j *jointNudgeCity) wantQueued(want int) {
+	j.t.Helper()
+	if got := j.queued(); len(got) != want {
+		j.t.Fatalf("queued nudges = %d, want %d: %+v", len(got), want, got)
+	}
+}
+
+func (j *jointNudgeCity) target(seat beads.Bead) nudgeTarget {
+	j.t.Helper()
+	target, err := resolveNudgeTarget(seat.Metadata["session_name"], io.Discard)
+	if err != nil {
+		j.t.Fatalf("resolveNudgeTarget: %v", err)
+	}
+	return target
+}
+
+// deliverQueued runs one delivery pass for seat, as its poller does once the
+// seat is idle: the delayed delivery of what is queued for it.
+func (j *jointNudgeCity) deliverQueued(seat beads.Bead) {
+	j.t.Helper()
+	target := j.target(seat)
+	store := openNudgeBeadStore(j.cityPath).Store
+	idle := time.Now().Add(-time.Hour)
+	obs := worker.LiveObservation{Running: true, Alive: true, LastActivity: &idle}
+	if _, err := tryDeliverQueuedNudgesByPoller(target, store, cliSessionStore(store, target.cfg, target.cityPath), j.sp, 3*time.Second, obs); err != nil {
+		j.t.Fatalf("delivering the queue: %v", err)
+	}
 }
 
 func jointBeadEvent(t *testing.T, typ string, b beads.Bead) events.Event {
@@ -720,28 +847,285 @@ func (j *jointNudgeCity) realReady() string {
 	return stdout.String()
 }
 
-// A seat whose provider gc session nudge cannot type into at a safe boundary
-// gets the order's nudge queued, with exit 0 and no marker. The order records
-// the pair as sent, and the controller, seeing no marker, nudges the seat too.
-// This pins current behavior; it is not one of the five points, which all
-// speak of a delivered nudge.
-func TestJointNudge_QueuedOrderNudgeLeavesNoMarker(t *testing.T) {
-	j := newJointNudgeCity(t, "local", "codex")
-	seat := j.seatWithActivity(time.Hour)
-	j.settle(seat)
-	a := jointAnnouncements(t)["route"]
+// A queued-delivery seat gets one work notice for one demand. An order's
+// notice queued first holds the controller, through its grace and backoffs,
+// until the queue delivers it; the delivery sends the order's pair.
+func TestJointNudge_QueuedOrderNoticeIsDeliveredOnce(t *testing.T) {
+	for name, a := range jointAnnouncements(t) {
+		t.Run(name, func(t *testing.T) {
+			j := newQueuedJointNudgeCity(t)
+			seat := j.seatWithActivity(time.Hour)
+			j.settle(seat)
 
-	j.fire(seat, a.announce(j, seat))
-	j.wantScriptNudges(1, seat)
-	if out := j.replay(); !strings.HasPrefix(out, "Queued nudge for ") {
-		t.Fatalf("gc session nudge printed %q, want it queued", out)
+			j.fire(seat, a.announce(j, seat))
+			j.wantScriptNudges(1, seat)
+			j.wantQueued(1)
+			for range 3 {
+				j.tick()
+				j.elapse(idleClaimNudgeBackoff+5*time.Second, seat)
+			}
+			if n := j.typed(seat); n != 0 {
+				t.Fatalf("controller typed %d times while the order's notice was queued, want 0", n)
+			}
+
+			j.deliverQueued(seat)
+			j.tick()
+			if n := j.typed(seat); n != 1 {
+				t.Fatalf("typed %d times after the queue delivered, want 1", n)
+			}
+			if j.marker(seat) == "" {
+				t.Fatal("the delivered notice left no marker")
+			}
+			j.fire(seat, a.otherBead(t))
+			j.wantScriptNudges(1, seat)
+			j.wantPending(a.pending, a.pair, false)
+			j.wantQueued(0)
+		})
 	}
-	j.wantPending(a.pending, a.pair, false)
-	if j.typed(seat) != 0 || j.marker(seat) != "" {
-		t.Fatalf("typed %d, marker %q, want nothing delivered or stamped", j.typed(seat), j.marker(seat))
+}
+
+// expireQueued passes the queue a time past every notice's deadline.
+func expireQueued(j *jointNudgeCity, seat beads.Bead) {
+	j.t.Helper()
+	if _, err := claimDueQueuedNudgesForTarget(j.cityPath, j.target(seat), nil, time.Now().Add(25*time.Hour)); err != nil {
+		j.t.Fatal(err)
 	}
-	j.tick()
+	j.wantQueued(0)
+}
+
+// failQueued charges delivery failures to the queued notice until the queue
+// gives it up.
+func failQueued(j *jointNudgeCity, _ beads.Bead) {
+	j.t.Helper()
+	queued := j.queued()
+	if len(queued) != 1 {
+		j.t.Fatalf("queued nudges = %d, want 1", len(queued))
+	}
+	for i := range defaultQueuedNudgeMaxAttempts {
+		at := time.Now().Add(time.Duration(i) * 20 * time.Second)
+		if err := recordQueuedNudgeFailure(j.cityPath, []string{queued[0].ID}, errors.New("delivery failed"), at); err != nil {
+			j.t.Fatal(err)
+		}
+	}
+	j.wantQueued(0)
+}
+
+// A queued notice that dies undelivered did not announce the work: the order's
+// next firing asks again, and the controller is free to.
+func TestJointNudge_UndeliveredQueuedNoticeIsAnnouncedAgain(t *testing.T) {
+	deaths := map[string]func(*jointNudgeCity, beads.Bead){"expired": expireQueued, "failed for good": failQueued}
+	for death, die := range deaths {
+		for _, name := range []string{"route", "cascade assigned"} {
+			t.Run(death+", order again, "+name, func(t *testing.T) {
+				j := newQueuedJointNudgeCity(t)
+				seat := j.seatWithActivity(time.Hour)
+				a := jointAnnouncements(t)[name]
+				j.fire(seat, a.announce(j, seat))
+				j.wantQueued(1)
+				die(j, seat)
+
+				j.fire(seat, a.otherBead(t))
+				j.wantScriptNudges(2, seat)
+				j.wantQueued(1)
+				j.deliverQueued(seat)
+				if n := j.typed(seat); n != 1 {
+					t.Fatalf("typed %d times, want the second notice delivered once", n)
+				}
+				j.fire(seat, a.otherBead(t))
+				j.wantScriptNudges(2, seat)
+				j.wantPending(a.pending, a.pair, false)
+			})
+		}
+		t.Run(death+", controller", func(t *testing.T) {
+			j := newQueuedJointNudgeCity(t)
+			seat := j.seatWithActivity(time.Hour)
+			j.settle(seat)
+			a := jointAnnouncements(t)["route"]
+			j.fire(seat, a.announce(j, seat))
+			j.wantQueued(1)
+			die(j, seat)
+
+			j.tick()
+			if n := j.typed(seat); n != 1 {
+				t.Fatalf("controller typed %d times after the queued notice died, want 1", n)
+			}
+		})
+	}
+}
+
+// Two orders, one after the other, queue one notice for the seat. The second
+// pair waits, and gets its own notice after the first one's cooldown.
+func TestJointNudge_SecondOrderWaitsBehindQueuedNotice(t *testing.T) {
+	j := newQueuedJointNudgeCity(t)
+	seat := j.seatWithActivity(time.Hour)
+	route, cascade := jointAnnouncements(t)["route"], jointAnnouncements(t)["cascade routed"]
+
+	j.fire(seat, route.announce(j, seat))
+	j.wantQueued(1)
+	j.fire(seat, cascade.announce(j, seat))
+	j.wantScriptNudges(2, seat)
+	j.wantQueued(1)
+	j.wantPending(cascade.pending, cascade.pair, true)
+
+	j.deliverQueued(seat)
 	if n := j.typed(seat); n != 1 {
-		t.Fatalf("controller typed %d times while the order's nudge was queued, want 1", n)
+		t.Fatalf("typed %d times, want one delivery", n)
+	}
+	j.fire(seat, cascade.otherBead(t)) // inside the cooldown
+	j.wantScriptNudges(2, seat)
+	j.wantPending(cascade.pending, cascade.pair, true)
+
+	j.elapse(3*time.Minute+5*time.Second, seat)
+	j.fire(seat, cascade.otherBead(t))
+	j.wantScriptNudges(3, seat)
+	j.wantQueued(1)
+	j.deliverQueued(seat)
+	if n := j.typed(seat); n != 2 {
+		t.Fatalf("typed %d times, want the waiting pair's own delivery", n)
+	}
+	j.fire(seat, cascade.otherBead(t))
+	j.wantPending(cascade.pending, cascade.pair, false)
+}
+
+// hideQueue moves the queue file aside until the returned function runs: what
+// a reader sees of a notice queued just after it looked.
+func (j *jointNudgeCity) hideQueue() func() {
+	j.t.Helper()
+	path := nudgequeue.StatePath(j.cityPath)
+	if err := os.Rename(path, path+".aside"); err != nil {
+		j.t.Fatal(err)
+	}
+	return func() {
+		j.t.Helper()
+		if err := os.Rename(path+".aside", path); err != nil {
+			j.t.Fatal(err)
+		}
+	}
+}
+
+// elapse also ages the notices the pending files hold. The scripts stamp them
+// with the wall clock, so moving only the delivery stamps would read as a
+// delivery older than its notice.
+func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
+	j.t.Helper()
+	j.unnamedDemandCity.elapse(d, seats...)
+	paths, err := filepath.Glob(filepath.Join(j.cityPath, ".gc", "runtime", "packs", "*", "*-pending.json"))
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			j.t.Fatal(err)
+		}
+		var pending map[string]map[string]any
+		if err := json.Unmarshal(data, &pending); err != nil {
+			j.t.Fatal(err)
+		}
+		for _, pair := range pending {
+			notices, _ := pair["notices"].(map[string]any)
+			for _, raw := range notices {
+				notice := raw.(map[string]any)
+				notice["at"] = notice["at"].(float64) - d.Seconds()
+				notice["expires"] = notice["expires"].(float64) - d.Seconds()
+			}
+		}
+		if data, err = json.Marshal(pending); err != nil {
+			j.t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			j.t.Fatal(err)
+		}
+	}
+}
+
+// A queued item that only carries someone's message is not news of work: it
+// holds back neither the controller nor the order's notice, which is given up
+// after ten minutes undelivered rather than after the queue's ordinary day.
+func TestJointNudge_OtherQueuedItemsDoNotBlockWorkNotices(t *testing.T) {
+	queueMessage := func(j *jointNudgeCity, seat beads.Bead) {
+		j.t.Helper()
+		var stdout, stderr bytes.Buffer
+		args := []string{"--city", j.cityPath, "session", "nudge", seat.Metadata["session_name"], "a message from a person"}
+		clearBuiltinImportWarningCache()
+		if code := run(args, &stdout, &stderr); code != 0 {
+			j.t.Fatalf("gc %q = %d\n%s", args, code, stderr.String())
+		}
+		j.wantQueued(1)
+	}
+	t.Run("controller", func(t *testing.T) {
+		j := newQueuedJointNudgeCity(t)
+		seat := j.seatWithActivity(time.Hour)
+		j.settle(seat)
+		queueMessage(j, seat)
+		j.tick()
+		if n := j.typed(seat); n != 1 {
+			t.Fatalf("controller typed %d times beside a queued message, want 1", n)
+		}
+	})
+	t.Run("order", func(t *testing.T) {
+		j := newQueuedJointNudgeCity(t)
+		seat := j.seatWithActivity(time.Hour)
+		j.settle(seat)
+		queueMessage(j, seat)
+		j.fire(seat, jointAnnouncements(t)["route"].announce(j, seat))
+		j.wantScriptNudges(1, seat)
+		j.wantQueued(2)
+		var lives []time.Duration
+		for _, item := range j.queued() {
+			if item.Message != "a message from a person" {
+				lives = append(lives, item.ExpiresAt.Sub(item.CreatedAt))
+			}
+		}
+		if len(lives) != 1 || lives[0] != 10*time.Minute {
+			t.Fatalf("the order's notice lives %v, want [10m0s]", lives)
+		}
+	})
+}
+
+// When the controller delivered first, or raced the order, the order's queued
+// notice does not arrive as a second one inside the cooldown.
+func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
+	cases := map[string]func(*jointNudgeCity, beads.Bead, jointAnnouncement){
+		"queued before the controller delivered": func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
+			j.fire(seat, a.announce(j, seat))
+			j.wantQueued(1)
+			restore := j.hideQueue()
+			j.tick()
+			restore()
+		},
+		"order listed the sessions before the delivery": func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
+			stale := j.sessionList()
+			j.tick()
+			j.fireListed(stale, a.announce(j, seat))
+			j.wantQueued(1)
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			j := newQueuedJointNudgeCity(t)
+			seat := j.seatWithActivity(time.Hour)
+			j.settle(seat)
+			a := jointAnnouncements(t)["route"]
+
+			arrange(j, seat, a)
+			if n := j.typed(seat); n != 1 {
+				t.Fatalf("controller typed %d times, want 1", n)
+			}
+			j.deliverQueued(seat)
+			if n := j.typed(seat); n != 1 {
+				t.Fatalf("typed %d times, want the queued notice withdrawn", n)
+			}
+			j.wantQueued(0)
+
+			// Past the cooldown the pair, never sent itself, is announced.
+			j.elapse(idleClaimNudgeBackoff+5*time.Second, seat)
+			j.fire(seat, a.otherBead(t))
+			j.wantScriptNudges(2, seat)
+			j.deliverQueued(seat)
+			if n := j.typed(seat); n != 2 {
+				t.Fatalf("typed %d times after the cooldown, want 2", n)
+			}
+		})
 	}
 }
