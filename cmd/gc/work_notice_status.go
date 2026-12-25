@@ -7,6 +7,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
 // The states gc nudge status --notice reports for one nudge.
@@ -93,7 +94,7 @@ func nudgeNoticeStatuses(cityPath string, ids []string, now time.Time) ([]nudgeN
 		known[item.ID] = nudgeNoticeStatus{ID: item.ID, State: nudgeNoticeQueued}
 	}
 
-	var shadows *nudgequeue.Store
+	var shadows storebinding.NudgeShadows
 	out := make([]nudgeNoticeStatus, 0, len(ids))
 	for _, id := range ids {
 		status, ok := known[id]
@@ -103,7 +104,7 @@ func nudgeNoticeStatuses(cityPath string, ids []string, now time.Time) ([]nudgeN
 				if err != nil {
 					return nil, err
 				}
-				shadows = nudgeFrontDoor(store)
+				shadows = nudgeShadows(store)
 			}
 			shadow, found, err := shadows.FindIncludingTerminal(id)
 			status = nudgeNoticeStatus{ID: id, State: nudgeNoticeUnknown}

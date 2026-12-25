@@ -770,17 +770,6 @@ func failedQueuedNudge(item queuedNudge, cause error, now time.Time) (queuedNudg
 	return item, false
 }
 
-func terminalStateForDeadQueuedNudge(item queuedNudge) string {
-	switch strings.TrimSpace(item.LastError) {
-	case "expired":
-		return "expired"
-	case "superseded":
-		return "superseded"
-	default:
-		return "failed"
-	}
-}
-
 // noMaintenanceDeadline returns a deadline far enough in the future that a
 // nudge-queue maintenance pass never stops early. Used by tests that
 // exercise the recover/prune primitives' own full-drain behavior directly.
