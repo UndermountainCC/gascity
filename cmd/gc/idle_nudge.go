@@ -803,7 +803,7 @@ func parseClaimHold(v string) (string, time.Time) {
 
 func (p poolClaimBackstop) observe(store beads.Store, s *beads.Bead, target backstopTarget, now time.Time, stdout io.Writer) {
 	if p.unnamed {
-		writeSessionMetadata(store, s, unnamedDemandMarkerFor(*s, 0, now, ""), unnamedDemandNudgeLabel, stdout)
+		writeSessionMetadata(store, s, unnamedDemandMarkerPatch(unnamedDemandMarkerArgs(*s, 0, now, "")), unnamedDemandNudgeLabel, stdout)
 		return
 	}
 	// A new assignment, or a new incarnation, starts without the old latch.
@@ -813,7 +813,7 @@ func (p poolClaimBackstop) observe(store beads.Store, s *beads.Bead, target back
 
 func (p poolClaimBackstop) reserve(store beads.Store, s *beads.Bead, target backstopTarget, attempts int, now time.Time, stdout io.Writer) bool {
 	if p.unnamed {
-		return writeSessionMetadata(store, s, unnamedDemandMarkerFor(*s, attempts, now, s.Metadata[unnamedDemandNudgeExhaustedKey]), unnamedDemandNudgeLabel, stdout)
+		return writeSessionMetadata(store, s, unnamedDemandMarkerPatch(unnamedDemandMarkerArgs(*s, attempts, now, s.Metadata[unnamedDemandNudgeExhaustedKey])), unnamedDemandNudgeLabel, stdout)
 	}
 	return writeIdleClaimMarker(store, s, target.ID, attempts, now, stdout)
 }
@@ -839,9 +839,8 @@ func (p poolClaimBackstop) exhausted(store beads.Store, s *beads.Bead, stdout io
 		if s.Metadata[unnamedDemandNudgeExhaustedKey] != "" {
 			return
 		}
-		logged := unnamedDemandMarkerPatch(s.Metadata[unnamedDemandNudgeCountKey], s.Metadata[unnamedDemandNudgeAtKey],
-			s.Metadata[unnamedDemandNudgeTokenKey], s.Metadata[unnamedDemandNudgeClaimKey], p.now.UTC().Format(time.RFC3339))
-		if writeSessionMetadata(store, s, logged, unnamedDemandNudgeLabel, stdout) {
+		if writeSessionMetadata(store, s, unnamedDemandMarkerPatch(s.Metadata[unnamedDemandNudgeCountKey], s.Metadata[unnamedDemandNudgeAtKey],
+			s.Metadata[unnamedDemandNudgeTokenKey], s.Metadata[unnamedDemandNudgeClaimKey], p.now.UTC().Format(time.RFC3339)), unnamedDemandNudgeLabel, stdout) {
 			fmt.Fprintf(stdout, "%s: %s has not claimed after %d nudges; from now at most one every %s while demand is counted\n", //nolint:errcheck // best-effort
 				unnamedDemandNudgeLabel, strings.TrimSpace(s.Metadata["session_name"]), idleClaimNudgeMaxAttempts, unnamedDemandNudgeRearm)
 		}

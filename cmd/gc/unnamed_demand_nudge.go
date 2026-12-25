@@ -292,16 +292,16 @@ func (p unnamedDemandBackstop) undelivered(s beads.Bead, err error) bool {
 	return true
 }
 
-// unnamedDemandMarkerFor is the marker recording attempts delivery attempts on
-// seat s as of now; exhausted is unnamedDemandNudgeExhaustedKey's value.
-func unnamedDemandMarkerFor(s beads.Bead, attempts int, now time.Time, exhausted string) map[string]string {
-	return unnamedDemandMarkerPatch(
-		strconv.Itoa(attempts),
+// unnamedDemandMarkerArgs are unnamedDemandMarkerPatch's arguments for the
+// marker recording attempts delivery attempts on seat s as of now; exhausted is
+// unnamedDemandNudgeExhaustedKey's value. Each write calls the patch builder
+// itself, where TestLegacyRawSessionWrites can resolve the keys.
+func unnamedDemandMarkerArgs(s beads.Bead, attempts int, now time.Time, exhausted string) (count, at, token, claim, exhaustedAt string) {
+	return strconv.Itoa(attempts),
 		now.UTC().Format(time.RFC3339),
 		strings.TrimSpace(s.Metadata["instance_token"]),
 		strings.TrimSpace(s.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]),
-		exhausted,
-	)
+		exhausted
 }
 
 // unnamedDemandMarkerPatch is the patch that writes, or with empty values
