@@ -8,6 +8,7 @@ go_library(
         "state_file_queue.go",
         "store.go",
         "waits.go",
+        "worknotice.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/nudgequeue",
     visibility = ["//:__subpackages__"],
@@ -30,6 +31,7 @@ go_test(
         "store_test.go",
         "testenv_import_test.go",
         "waits_test.go",
+        "worknotice_test.go",
     ],
     embed = [":nudgequeue"],
     deps = [

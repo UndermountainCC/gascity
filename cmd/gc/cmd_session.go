@@ -3241,7 +3241,7 @@ var sessionKillWaitLease = session.WaitOperatorRuntimeLease
 // newSessionNudgeCmd creates the "gc session nudge <id-or-alias> <message>" command.
 func newSessionNudgeCmd(stdout, stderr io.Writer) *cobra.Command {
 	var delivery, key string
-	var jsonOutput bool
+	var work, jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "nudge <id-or-alias> <message...>",
 		Short: "Send a text message to a running session",
@@ -3272,7 +3272,7 @@ cannot be written is refused.`,
 				fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 				return errExit
 			}
-			if cmdSessionNudge(args, mode, key, jsonOutput, stdout, stderr) != 0 {
+			if runSessionNudge(args, mode, key, work, jsonOutput, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
@@ -3282,6 +3282,7 @@ cannot be written is refused.`,
 	cmd.Flags().StringVar(&delivery, "delivery", string(nudgeDeliveryWaitIdle), "delivery mode: immediate, wait-idle, or queue")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "JSON output")
 	cmd.Flags().StringVar(&key, "key", "", sessionNudgeKeyUsage)
+	cmd.Flags().BoolVar(&work, "work", false, "the message only announces waiting work: where it must be queued, at most one such notice waits per session, for at most 10m")
 	return cmd
 }
 
@@ -3615,6 +3616,8 @@ type sessionNudgeJSON struct {
 	OpID     string `json:"op_id,omitempty"`
 	Key      string `json:"key,omitempty"`
 	Replayed bool   `json:"replayed,omitempty"`
+	// WorkNotice is the queued work notice of a --work nudge.
+	WorkNotice *sessionNudgeWorkNotice `json:"work_notice,omitempty"`
 }
 
 // cmdSessionNudge is the CLI entry point for "gc session nudge", recorded
@@ -3624,6 +3627,12 @@ type sessionNudgeJSON struct {
 // journal cannot record, or, when [ops] authoritative lists message, a lane
 // op that cannot be written (resolveSessionNudgeTarget).
 func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, key string, jsonOutput bool, stdout, stderr io.Writer) int {
+	return runSessionNudge(args, delivery, key, false, jsonOutput, stdout, stderr)
+}
+
+// runSessionNudge is cmdSessionNudge for a message that, with work, only
+// announces waiting work (--work).
+func runSessionNudge(args []string, delivery nudgeDeliveryMode, key string, work, jsonOutput bool, stdout, stderr io.Writer) int {
 	target := args[0]
 	message := strings.Join(args[1:], " ")
 
@@ -3644,6 +3653,7 @@ func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, key string, json
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	targetInfo.workNotice = work
 	return deliverSessionNudge(targetInfo, message, delivery, key, jsonOutput, stdout, stderr)
 }
 

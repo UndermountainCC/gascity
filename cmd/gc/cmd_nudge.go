@@ -168,6 +168,9 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	// workNotice marks a nudge that only announces waiting work
+	// (queuesAsWorkNotice).
+	workNotice bool
 	// fromClaim marks a target built from a contract ClaimTarget
 	// (fileClaimTarget): its queue keys are exactly claimKeys.
 	fromClaim bool
@@ -1050,6 +1053,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		// ack; it is skipped rather than run into the deadline.
 		if hookDeadlineStillLeavesTime() {
 			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+			stampDeliveredWorkNotices(deliverySessFront, target.sessionID, items, time.Now())
 		}
 		return 0
 	}
@@ -1058,6 +1062,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+	stampDeliveredWorkNotices(deliverySessFront, target.sessionID, items, time.Now())
 	return 0
 }
 
@@ -1459,6 +1464,8 @@ type sessionNudgeResult struct {
 	// note, when set, is the downgrade wording for a queued nudge in place of
 	// the one undelivered names (a question dialog is not a permission prompt).
 	note string
+	// work is the queued work notice of a --work nudge.
+	work *sessionNudgeWorkNotice
 }
 
 // deliverSessionNudgeKeyed records the nudge as a message{role: notice} op
@@ -1659,7 +1666,7 @@ func writeSessionNudgeResult(target nudgeTarget, mode nudgeDeliveryMode, jsonOut
 		if note == "" {
 			note = queuedNudgeDowngradeNote(target, res.undelivered)
 		}
-		return writeQueuedSessionNudgeNote(target, mode, jsonOutput, note, op, stdout, stderr)
+		return writeQueuedSessionNudgeNote(target, mode, jsonOutput, note, res.work, op, stdout, stderr)
 	}
 	if jsonOutput {
 		result := sessionNudgeJSON{
@@ -2063,7 +2070,15 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 // queueSessionNudgeWithNote is queueSessionNudgeWithWorker with note, the
 // downgrade wording that replaces the one undelivered names ("" keeps it).
 func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, undelivered worker.NudgeUndeliveredReason, note string) (sessionNudgeResult, error) {
-	if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))); err != nil {
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+	var work *sessionNudgeWorkNotice
+	if queuesAsWorkNotice(target, undelivered) {
+		notice, err := enqueueWorkNotice(target.cityPath, item)
+		if err != nil {
+			return sessionNudgeResult{}, err
+		}
+		work = &notice
+	} else if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
 		return sessionNudgeResult{}, err
 	}
 	// The observe is a session-class read; route through the session store
@@ -2071,7 +2086,7 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 	if obs, err := workerObserveNudgeTarget(target, cliSessionStore(store, target.cfg, target.cityPath), sp); err == nil && obs.Running {
 		maybeStartNudgePoller(target)
 	}
-	return sessionNudgeResult{queued: true, undelivered: undelivered, note: note}, nil
+	return sessionNudgeResult{queued: true, undelivered: undelivered, note: note, work: work}, nil
 }
 
 // writeQueuedSessionNudgeResult reports a queued nudge truthfully: WHERE it was
@@ -2080,12 +2095,12 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 // and, when the live leg was skipped rather than tried, WHY. op (nil when none)
 // is the op that backs the run, which --json names.
 func writeQueuedSessionNudgeResult(target nudgeTarget, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, op *cliOp, stdout, stderr io.Writer) int {
-	return writeQueuedSessionNudgeNote(target, mode, jsonOutput, queuedNudgeDowngradeNote(target, undelivered), op, stdout, stderr)
+	return writeQueuedSessionNudgeNote(target, mode, jsonOutput, queuedNudgeDowngradeNote(target, undelivered), nil, op, stdout, stderr)
 }
 
 // writeQueuedSessionNudgeNote is writeQueuedSessionNudgeResult with the
 // rendered downgrade note.
-func writeQueuedSessionNudgeNote(target nudgeTarget, mode nudgeDeliveryMode, jsonOutput bool, note string, op *cliOp, stdout, stderr io.Writer) int {
+func writeQueuedSessionNudgeNote(target nudgeTarget, mode nudgeDeliveryMode, jsonOutput bool, note string, work *sessionNudgeWorkNotice, op *cliOp, stdout, stderr io.Writer) int {
 	if jsonOutput {
 		result := sessionNudgeJSON{
 			SchemaVersion: "1",
@@ -2096,6 +2111,7 @@ func writeQueuedSessionNudgeNote(target nudgeTarget, mode nudgeDeliveryMode, jso
 			Delivery:      string(mode),
 			Queued:        true,
 			Outcome:       "queued",
+			WorkNotice:    work,
 		}
 		result.OpID, result.Key, result.Replayed = op.jsonFields()
 		return writeCLIJSONLineOrExit(stdout, stderr, "gc session nudge", result)
@@ -2876,6 +2892,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// not run through failedQueuedNudge's attempt-counting/dead-letter
 			// path — that would re-inject the same reminder on the next pass.
 			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+			stampDeliveredWorkNotices(deliverySessFront, target.sessionID, items, time.Now())
 			ackErr := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
 			return true, errors.Join(bookkeepErr, ackErr)
 		}
@@ -2893,6 +2910,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	}
 	telemetry.RecordNudge(context.Background(), target.agentKey(), nil)
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+	stampDeliveredWorkNotices(deliverySessFront, target.sessionID, items, time.Now())
 	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)))
 }
 
@@ -3336,6 +3354,9 @@ func splitQueuedNudgesForDelivery(sessFront *session.Store, mp mail.Provider, it
 // resolved (a wait that fired, a mail message already read) is withdrawn
 // instead of waking the target for stale news. See gastownhall/gascity#5321.
 func blockedQueuedNudgeReason(sessFront *session.Store, mp mail.Provider, item queuedNudge) (string, bool, error) {
+	if nudgequeue.IsWorkNotice(item) {
+		return blockedQueuedWorkNoticeReason(sessFront, item)
+	}
 	switch item.Source {
 	case "wait":
 		return blockedQueuedWaitNudgeReason(sessFront, item)

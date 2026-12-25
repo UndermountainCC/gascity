@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1083,32 +1084,185 @@ func TestJointNudge_OtherQueuedItemsDoNotBlockWorkNotices(t *testing.T) {
 	})
 }
 
+// A workflow's first step can reach a pool after its seat closed the bead that
+// started it and the controller cleared that trigger. The idle seat hears of
+// the step once, from whichever path acts first, and of a later step only when
+// its blocker closes, however many ready beads sort before them.
+func TestJointNudge_WorkflowStepReachesIdleSeat(t *testing.T) {
+	arrange := func(t *testing.T) (j *jointNudgeCity, seat beads.Bead, steps []beads.Bead, ready func()) {
+		t.Helper()
+		j = newQueuedJointNudgeCity(t)
+		readyFile := filepath.Join(j.answers, "ready")
+		j.cfg.Agents[jointWorkerIndex(t, j.cfg)].ScaleCheck = jointScaleCheck(readyFile)
+		ready = func() {
+			t.Helper()
+			j.answer("ready", j.realReady())
+		}
+		first := 0
+		for range 120 {
+			j.create(beads.Bead{Title: "other ready work", Type: "task", Priority: &first})
+		}
+		routed := map[string]string{beadmeta.RoutedToMetadataKey: "worker"}
+
+		trigger := j.create(beads.Bead{Title: "the bead that started the seat", Type: "task", Metadata: routed})
+		seat = j.addSeat(1, map[string]string{beadmeta.TriggerBeadIDMetadataKey: trigger.ID})
+		name := seat.Metadata["session_name"]
+		j.sp.WaitForIdleErrors[name] = nil
+		status := "in_progress"
+		j.update(trigger.ID, beads.UpdateOpts{Status: &status, Assignee: &name})
+		ready()
+		j.tick()
+		if err := j.store.Close(trigger.ID); err != nil {
+			t.Fatal(err)
+		}
+		j.active(seat, time.Hour)
+		ready()
+		j.tick()
+		if got := j.seat(seat).Metadata[beadmeta.TriggerBeadIDMetadataKey]; got != "" {
+			t.Fatalf("trigger = %q after its bead closed, want cleared", got)
+		}
+		if n := j.typed(seat); n != 0 {
+			t.Fatalf("typed %d times before the workflow, want 0", n)
+		}
+
+		root := j.create(beads.Bead{Title: "workflow", Type: "task"})
+		for i := range 3 {
+			step := j.create(beads.Bead{Title: "step " + strconv.Itoa(i+1), Type: "task", ParentID: root.ID, Metadata: routed})
+			if i > 0 {
+				if err := j.store.DepAdd(step.ID, steps[i-1].ID, "blocks"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			steps = append(steps, step)
+		}
+		ready()
+		var rows []beads.Bead
+		if err := json.Unmarshal([]byte(j.realReady()), &rows); err != nil {
+			t.Fatal(err)
+		}
+		at := slices.IndexFunc(rows, func(b beads.Bead) bool { return b.ID == steps[0].ID })
+		if at <= 100 {
+			t.Fatalf("the first step is row %d of the ready read, want past 100", at)
+		}
+		for _, blocked := range steps[1:] {
+			if slices.ContainsFunc(rows, func(b beads.Bead) bool { return b.ID == blocked.ID }) {
+				t.Fatalf("blocked step %s reads as ready", blocked.ID)
+			}
+		}
+		return j, seat, steps, ready
+	}
+	announce := func(j *jointNudgeCity, seat beads.Bead, steps []beads.Bead) {
+		j.t.Helper()
+		var evs []events.Event
+		for _, step := range steps {
+			evs = append(evs, jointBeadEvent(j.t, events.BeadUpdated, step))
+		}
+		j.fire(seat, evs...)
+	}
+	passGrace := func(j *jointNudgeCity, seat beads.Bead) {
+		j.t.Helper()
+		j.tick()
+		j.elapse(2*idleClaimNudgeGrace, seat)
+		j.tick()
+	}
+	wantTyped := func(j *jointNudgeCity, seat beads.Bead, want int) {
+		j.t.Helper()
+		if n := j.typed(seat); n != want {
+			j.t.Fatalf("typed %d times, want %d", n, want)
+		}
+	}
+	// The next step is announced once its blocker closes.
+	closeFirst := func(j *jointNudgeCity, seat beads.Bead, steps []beads.Bead, ready func()) {
+		j.t.Helper()
+		j.elapse(idleClaimNudgeBackoff+5*time.Second, seat)
+		if err := j.store.Close(steps[0].ID); err != nil {
+			j.t.Fatal(err)
+		}
+		ready()
+		next, err := json.Marshal(steps[1:2])
+		if err != nil {
+			j.t.Fatal(err)
+		}
+		j.answer("up-"+steps[0].ID, string(next))
+		before := len(j.scriptNudges())
+		j.fire(seat, jointBeadEvent(j.t, events.BeadClosed, beads.Bead{ID: steps[0].ID, Status: "closed"}))
+		j.wantScriptNudges(before+1, seat)
+		j.deliverQueued(seat)
+	}
+
+	t.Run("controller first", func(t *testing.T) {
+		j, seat, steps, ready := arrange(t)
+		j.tick()
+		wantTyped(j, seat, 0) // inside the grace
+		passGrace(j, seat)
+		wantTyped(j, seat, 1)
+		j.tick()
+		announce(j, seat, steps)
+		j.wantScriptNudges(0, seat)
+		wantTyped(j, seat, 1)
+		closeFirst(j, seat, steps, ready)
+		wantTyped(j, seat, 2)
+	})
+	t.Run("order first", func(t *testing.T) {
+		j, seat, steps, ready := arrange(t)
+		announce(j, seat, steps)
+		j.wantScriptNudges(1, seat)
+		passGrace(j, seat)
+		wantTyped(j, seat, 0) // the order's notice waits
+		j.deliverQueued(seat)
+		j.tick()
+		wantTyped(j, seat, 1)
+		calls, err := os.ReadFile(filepath.Join(j.answers, "calls"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(calls), "ready --limit 0 --json\n") {
+			t.Fatalf("the order did not read every ready row:\n%s", calls)
+		}
+		closeFirst(j, seat, steps, ready)
+		wantTyped(j, seat, 2)
+	})
+}
+
 // When the controller delivered first, or raced the order, the order's queued
-// notice does not arrive as a second one inside the cooldown.
+// notice does not arrive as a second one inside the cooldown. A pair queued
+// before that delivery was announced by it; a pair queued after it, from a list
+// read before it, is announced again after the cooldown.
 func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
-	cases := map[string]func(*jointNudgeCity, beads.Bead, jointAnnouncement){
-		"queued before the controller delivered": func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
-			j.fire(seat, a.announce(j, seat))
-			j.wantQueued(1)
-			restore := j.hideQueue()
-			j.tick()
-			restore()
+	cases := map[string]struct {
+		arrange func(*jointNudgeCity, beads.Bead, jointAnnouncement)
+		repeats bool
+	}{
+		"queued before the controller delivered": {
+			arrange: func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
+				j.fire(seat, a.announce(j, seat))
+				j.wantQueued(1)
+				restore := j.hideQueue()
+				j.tick()
+				restore()
+			},
 		},
-		"order listed the sessions before the delivery": func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
-			stale := j.sessionList()
-			j.tick()
-			j.fireListed(stale, a.announce(j, seat))
-			j.wantQueued(1)
+		"order listed the sessions before the delivery": {
+			arrange: func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
+				stale := j.sessionList()
+				j.tick()
+				// The order's times are whole seconds: in the same one, it takes
+				// the controller's delivery for its own notice's.
+				j.elapse(2*time.Second, seat)
+				j.fireListed(stale, a.announce(j, seat))
+				j.wantQueued(1)
+			},
+			repeats: true,
 		},
 	}
-	for name, arrange := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			j := newQueuedJointNudgeCity(t)
 			seat := j.seatWithActivity(time.Hour)
 			j.settle(seat)
 			a := jointAnnouncements(t)["route"]
 
-			arrange(j, seat, a)
+			tc.arrange(j, seat, a)
 			if n := j.typed(seat); n != 1 {
 				t.Fatalf("controller typed %d times, want 1", n)
 			}
@@ -1118,10 +1272,23 @@ func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
 			}
 			j.wantQueued(0)
 
-			// Past the cooldown the pair, never sent itself, is announced.
 			j.elapse(idleClaimNudgeBackoff+5*time.Second, seat)
 			j.fire(seat, a.otherBead(t))
-			j.wantScriptNudges(2, seat)
+			if tc.repeats {
+				j.wantScriptNudges(2, seat)
+			} else {
+				j.wantScriptNudges(1, seat)
+				j.wantPending(a.pending, a.pair, false)
+				// Another bead is still announced.
+				b := beads.Bead{ID: "ga-new", Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}}
+				rows, err := json.Marshal([]beads.Bead{b})
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.answer("ready", string(rows))
+				j.fire(seat, jointBeadEvent(t, events.BeadUpdated, b))
+				j.wantScriptNudges(2, seat)
+			}
 			j.deliverQueued(seat)
 			if n := j.typed(seat); n != 2 {
 				t.Fatalf("typed %d times after the cooldown, want 2", n)
