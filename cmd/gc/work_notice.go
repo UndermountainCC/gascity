@@ -63,7 +63,8 @@ func waitingWorkNotice(state nudgeQueueState, sessionID, continuationEpoch strin
 
 // enqueueWorkNotice queues item as a work notice, unless one already waits for
 // its session.
-func enqueueWorkNotice(cityPath string, item queuedNudge) (sessionNudgeWorkNotice, error) {
+func enqueueWorkNotice(cityPath string, item queuedNudge, ref *nudgequeue.WorkRef) (sessionNudgeWorkNotice, error) {
+	item.Work = ref
 	item.Reference = &nudgeReference{Kind: nudgequeue.ReferenceKindWorkNotice}
 	item.ExpiresAt = item.CreatedAt.Add(nudgequeue.WorkNoticeTTL)
 	report := func(notice queuedNudge, added bool) sessionNudgeWorkNotice {
@@ -108,9 +109,35 @@ func queuedWorkNotices(cityPath string, now time.Time, stdout io.Writer) func(se
 	}
 }
 
+// The reasons a claimed work notice is withdrawn under. The work-nudge scripts
+// read them back (gc nudge status --notice).
+const (
+	// workAlreadyAnnounced: a work nudge announced the notice's work.
+	workAlreadyAnnounced = "work-already-announced"
+	// workAnnouncedBefore: a work nudge reached the session too recently for
+	// another, but before the notice's work was waiting.
+	workAnnouncedBefore = "work-announced-before-notice"
+	// workNotClaimable: the notice's bead is not ready, or is held.
+	workNotClaimable = "work-not-claimable"
+	// workClaimedElsewhere: the notice's bead is assigned to another seat.
+	workClaimedElsewhere = "work-claimed-elsewhere"
+)
+
+// recordSeenWorkNudge notes on ref the session's last delivered work nudge. A
+// session it cannot read has none.
+func recordSeenWorkNudge(sessFront *session.Store, sessionID string, ref *nudgequeue.WorkRef) {
+	if ref == nil || !sessFront.Backed() || sessionID == "" {
+		return
+	}
+	if _, persisted, err := sessFront.GetPersistedResponse(sessionID); err == nil {
+		ref.SeenWorkNudgeAt = persisted.Metadata[session.MetadataLastWorkNudgeDeliveredAt]
+	}
+}
+
 // blockedQueuedWorkNoticeReason withdraws a claimed work notice when a work
 // nudge reached its session no more than a cooldown before the notice was
-// queued, or since. A session it cannot read is delivered to.
+// queued, or since. The reason says whether that nudge came while the notice's
+// work was waiting. A session it cannot read is delivered to.
 func blockedQueuedWorkNoticeReason(sessFront *session.Store, item queuedNudge) (string, bool, error) {
 	if !sessFront.Backed() || item.SessionID == "" {
 		return "", false, nil
@@ -123,7 +150,21 @@ func blockedQueuedWorkNoticeReason(sessFront *session.Store, item queuedNudge) (
 	if delivered.IsZero() || delivered.Before(item.CreatedAt.Add(-idleClaimNudgeBackoff)) {
 		return "", false, nil
 	}
-	return "work-already-announced", true, nil
+	if !announcedNoticeWork(item.Work, persisted.Metadata[session.MetadataLastWorkNudgeDeliveredAt], delivered) {
+		return workAnnouncedBefore, true, nil
+	}
+	return workAlreadyAnnounced, true, nil
+}
+
+// announcedNoticeWork reports whether the work nudge stamped raw, at delivered,
+// came after ref's work was waiting. Stamps are whole seconds, so one of the
+// second the work started waiting counts only when it was recorded after the
+// notice was queued. A notice that names no work counts every nudge.
+func announcedNoticeWork(ref *nudgequeue.WorkRef, raw string, delivered time.Time) bool {
+	if ref == nil || ref.Since == 0 || delivered.Unix() > ref.Since {
+		return true
+	}
+	return delivered.Unix() == ref.Since && raw != ref.SeenWorkNudgeAt
 }
 
 // stampLastWorkNudgeDeliveredAt records that a work nudge reached the session

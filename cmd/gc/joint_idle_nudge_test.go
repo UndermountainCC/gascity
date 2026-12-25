@@ -68,8 +68,8 @@ case "$1 $2" in
 "session list")
     [ "$*" = "session list --json --state active" ] || { echo "unstubbed: $*" >> "$D/unstubbed"; exit 99; }
     cat "$D/sessions" ;;
-"session nudge")
-    printf '%s\t%s\n' "$3" "$4" >> "$D/nudges"
+"session nudge" | "nudge status")
+    [ "$2" = "status" ] || printf '%s\t%s\n' "$3" "$4" >> "$D/nudges"
     if [ -f "$D/live" ]; then
         printf '%s\n' "$@" > "$D/request.tmp" && mv -f "$D/request.tmp" "$D/request"
         while [ ! -f "$D/reply" ]; do sleep 0.02; done
@@ -94,7 +94,7 @@ type jointNudgeCity struct {
 	now        time.Time // dispatcher clock
 	fired      int       // order script runs
 	replayed   int       // script nudges replayed through gc session nudge
-	live       bool      // the stub's `session nudge` runs the real command
+	live       bool      // the stub's nudge commands run the real ones
 }
 
 // newJointNudgeCity builds a file-store city with one pool agent "worker" on a
@@ -381,8 +381,8 @@ func (j *jointNudgeCity) dispatch() {
 	}
 }
 
-// serveNudge answers a script's waiting `gc session nudge` with what the real
-// command prints for the arguments the script used.
+// serveNudge answers a script's waiting `gc session nudge` or `gc nudge status`
+// with what the real command prints for the arguments the script used.
 func (j *jointNudgeCity) serveNudge() {
 	j.t.Helper()
 	request := filepath.Join(j.answers, "request")
@@ -1026,6 +1026,7 @@ func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
 			j.t.Fatal(err)
 		}
 		for _, pair := range pending {
+			pair["since"] = pair["since"].(float64) - d.Seconds()
 			notices, _ := pair["notices"].(map[string]any)
 			for _, raw := range notices {
 				notice := raw.(map[string]any)

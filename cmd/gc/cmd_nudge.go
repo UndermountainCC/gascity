@@ -171,6 +171,9 @@ type nudgeTarget struct {
 	// workNotice marks a nudge that only announces waiting work
 	// (queuesAsWorkNotice).
 	workNotice bool
+	// workRef names the work a work notice announces, nil when the sender
+	// named none.
+	workRef *nudgequeue.WorkRef
 	// fromClaim marks a target built from a contract ClaimTarget
 	// (fileClaimTarget): its queue keys are exactly claimKeys.
 	fromClaim bool
@@ -203,6 +206,8 @@ type nudgeStatusJSON struct {
 	// file was created. Omitted when empty (legacy-mode cities never
 	// populate it; a fresh queue has no ticks recorded yet).
 	DispatchSkips map[string]int64 `json:"dispatch_skips,omitempty"`
+	// Notices answers --notice; the lists above are then empty.
+	Notices []nudgeNoticeStatus `json:"notices,omitempty"`
 }
 
 type nudgeStatusCounts struct {
@@ -349,6 +354,7 @@ was asleep or was not at a safe interactive boundary yet.`,
 
 func newNudgeStatusCmd(stdout, stderr io.Writer) *cobra.Command {
 	var jsonOutput bool
+	var notices []string
 	cmd := &cobra.Command{
 		Use:   "status [session]",
 		Short: "Show queued and dead-letter nudges for a session",
@@ -367,9 +373,24 @@ open or answer, or an op row does not decode), it names what it could not
 read on stderr and exits 1: the text view still lists the rest, and --json
 prints the failure record instead of a partial result.
 
-Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
+Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.
+
+With --notice it reports instead what became of the named queued nudges, one
+state each: queued (waiting or being delivered), delivered, failed, expired,
+superseded, or unknown when neither the queue nor the nudge's record says. No
+session is needed.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
+			if len(notices) > 0 {
+				if len(args) > 0 {
+					fmt.Fprintln(stderr, "gc nudge status: --notice takes no session") //nolint:errcheck // best-effort stderr
+					return errExit
+				}
+				if cmdNudgeNoticeStatus(notices, jsonOutput, stdout, stderr) != 0 {
+					return errExit
+				}
+				return nil
+			}
 			if cmdNudgeStatus(args, jsonOutput, stdout, stderr) != 0 {
 				return errExit
 			}
@@ -377,6 +398,7 @@ Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
 		},
 	}
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output as JSON")
+	cmd.Flags().StringArrayVar(&notices, "notice", nil, "report what became of the queued nudge with this ID (repeatable)")
 	return cmd
 }
 
@@ -977,8 +999,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if len(rejected) > 0 {
 		_ = recordQueuedNudgeFailureWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now())
 	}
-	candidates := items
+	candidates, unclaimable := holdBackWorkNotices(target, deliverySessStore, items, stderr)
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
+	blocked = mergeBlockedQueuedNudges(blocked, unclaimable)
 	if err != nil {
 		// Release the claims so the next drain or poller pass retries
 		// promptly instead of waiting out the in-flight lease.
@@ -2073,7 +2096,15 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
 	var work *sessionNudgeWorkNotice
 	if queuesAsWorkNotice(target, undelivered) {
-		notice, err := enqueueWorkNotice(target.cityPath, item)
+		var ref *nudgequeue.WorkRef
+		if target.workRef != nil {
+			copied := *target.workRef
+			ref = &copied
+			if store != nil {
+				recordSeenWorkNudge(sessionFrontDoor(cliSessionStore(store, target.cfg, target.cityPath)), target.sessionID, ref)
+			}
+		}
+		notice, err := enqueueWorkNotice(target.cityPath, item, ref)
 		if err != nil {
 			return sessionNudgeResult{}, err
 		}
@@ -2783,8 +2814,9 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			bookkeepErr = fmt.Errorf("dead-lettering fence-mismatched nudges: %w", recErr)
 		}
 	}
-	candidates := items
+	candidates, unclaimable := holdBackWorkNotices(target, deliverySessStore, items, nudgeWarningWriter)
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
+	blocked = mergeBlockedQueuedNudges(blocked, unclaimable)
 	if err != nil {
 		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
 		return false, errors.Join(bookkeepErr, err, relErr)

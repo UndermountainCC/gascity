@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +15,8 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/readywork"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -404,6 +407,77 @@ func TestJointNudge_WorkArrivingJustAfterTheSeatAsked(t *testing.T) {
 					t.Fatalf("typed %d times after the seat claimed, want 1", n)
 				}
 			})
+		}
+	}
+}
+
+// A notice whose bead cannot be read at delivery stays queued, uncharged, for a
+// later pass, and gc nudge status says what became of it at each step.
+func TestJointNudge_UnreadableBeadKeepsTheNoticeQueued(t *testing.T) {
+	j := newQueuedJointNudgeCity(t)
+	seat := j.seatWithActivity(time.Hour)
+	j.fire(seat, jointAnnouncements(t)["route"].announce(j, seat))
+	j.wantQueued(1)
+	id := j.queued()[0].ID
+	wantStatus := func(now time.Time, want ...string) {
+		t.Helper()
+		got, err := nudgeNoticeStatuses(j.cityPath, []string{id, "no-such-nudge"}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[0].State != want[0] || got[1].State != nudgeNoticeUnknown {
+			t.Fatalf("notice statuses = %+v, want %s and unknown", got, want[0])
+		}
+	}
+	wantStatus(time.Now(), nudgeNoticeQueued)
+	wantStatus(time.Now().Add(nudgequeue.WorkNoticeTTL+time.Minute), nudgeNoticeExpired)
+
+	read := workNoticeReadyRows
+	t.Cleanup(func() { workNoticeReadyRows = read })
+	workNoticeReadyRows = func(string) ([]readywork.ReadyBead, error) { return nil, errors.New("store down") }
+	j.deliverQueued(seat)
+	if n := j.typed(seat); n != 0 {
+		t.Fatalf("typed %d times for a bead that was not read, want 0", n)
+	}
+	j.wantQueued(1)
+	if item := j.queued()[0]; item.Attempts != 0 || time.Until(item.DeliverAfter) < workNoticeRetryAfter/2 {
+		t.Fatalf("held back notice = %+v, want uncharged and delayed", item)
+	}
+
+	workNoticeReadyRows = read
+	if err := nudgequeue.WithState(j.cityPath, func(state *nudgequeue.State) error {
+		state.Pending[0].DeliverAfter = time.Now().Add(-time.Second)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j.deliverQueued(seat)
+	if n := j.typed(seat); n != 1 {
+		t.Fatalf("typed %d times, want the notice once its bead was read", n)
+	}
+	wantStatus(time.Now(), nudgeNoticeDelivered)
+}
+
+// A work nudge counts for a notice's work when it came after the work was
+// waiting; within that second, only when recorded after the notice was queued.
+func TestAnnouncedNoticeWork(t *testing.T) {
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	raw := at.Format(time.RFC3339)
+	ref := func(since time.Time, seen string) *nudgequeue.WorkRef {
+		return &nudgequeue.WorkRef{BeadID: "b", Since: since.Unix(), SeenWorkNudgeAt: seen}
+	}
+	for name, tc := range map[string]struct {
+		ref  *nudgequeue.WorkRef
+		want bool
+	}{
+		"no work named":                {nil, true},
+		"after the work waited":        {ref(at.Add(-time.Second), raw), true},
+		"before the work waited":       {ref(at.Add(time.Second), ""), false},
+		"same second, seen at enqueue": {ref(at, raw), false},
+		"same second, recorded since":  {ref(at, ""), true},
+	} {
+		if got := announcedNoticeWork(tc.ref, raw, at); got != tc.want {
+			t.Errorf("%s: announced = %v, want %v", name, got, tc.want)
 		}
 	}
 }
