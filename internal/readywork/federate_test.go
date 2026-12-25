@@ -391,3 +391,27 @@ func TestReadAnswersEveryStatusFromTheLiveHandle(t *testing.T) {
 		}
 	}
 }
+
+// partialReadyStore answers Ready with its rows and a partial-read error, as a
+// bd store does when some entries do not parse.
+type partialReadyStore struct{ beads.Store }
+
+func (s partialReadyStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.Ready(query...)
+	if err != nil {
+		return nil, err
+	}
+	return rows, &beads.PartialResultError{Op: "bd ready", Err: errors.New("one entry did not parse")}
+}
+
+// A leg that answers only part of its ready set fails the whole read: a bead
+// missing from a short array would read as not ready.
+func TestReadFailsOnAPartialLegRead(t *testing.T) {
+	healthy, short := beads.NewMemStore(), beads.NewMemStore()
+	mustCreate(t, healthy, beads.Bead{Title: "healthy work", Type: "task"})
+	mustCreate(t, short, beads.Bead{Title: "the part that parsed", Type: "task"})
+	rows, err := Read([]Leg{testLeg("city", healthy), testLeg("rig alpha", partialReadyStore{Store: short})}, Query{})
+	if !beads.IsPartialResult(err) || !strings.Contains(err.Error(), "rig alpha store") {
+		t.Fatalf("Read = %d rows, %v; want the partial leg's error", len(rows), err)
+	}
+}

@@ -509,3 +509,90 @@ func TestWorkNudgesSettleAPairByItsNotice(t *testing.T) {
 		})
 	}
 }
+
+// A ready read that fails proves no bead claimable, and loses no pair: the run
+// sends nothing and declares itself skipped, and the first good run sends once,
+// whether the event that named the pair is still in the order's lookback or has
+// left it.
+func TestWorkNudgesKeepThePairThroughAFailedReadyRead(t *testing.T) {
+	for failure, breakRead := range map[string]func(*orderFake){
+		"exit 1":     func(f *orderFake) { f.answer("ready.fail", "") },
+		"not a list": func(f *orderFake) { f.answer("ready", `{"error":"unavailable"}`) },
+	} {
+		for event, age := range map[string]func(*orderFake, workNudge){
+			"event in the lookback": func(*orderFake, workNudge) {},
+			"event gone":            func(f *orderFake, w workNudge) { w.quiet(f) },
+		} {
+			t.Run(failure+", "+event, func(t *testing.T) {
+				forEachWorkNudge(t, func(t *testing.T, f *orderFake, w workNudge) {
+					key := w.pairKey("worker-1")
+					w.arrange(f, "worker-1")
+					breakRead(f)
+					outcome := emptyOutcomeFile(t)
+					f.run(w.script, orders.ExecOutcomeFileEnv+"="+outcome)
+					f.wantNudges(0)
+					f.notRecorded(w.stateFile, key)
+					if got, declared := readOutcome(t, outcome); !declared || got.Outcome != orders.ExecOutcomeSkipped {
+						t.Fatalf("outcome = %+v (declared %v), want skipped", got, declared)
+					}
+
+					age(f, w)
+					f.run(w.script)
+					f.wantNudges(0)
+
+					if err := os.RemoveAll(filepath.Join(f.dir, "ready.fail")); err != nil {
+						t.Fatalf("restore ready: %v", err)
+					}
+					f.answer("ready", readyList("ga-dep"))
+					f.run(w.script)
+					f.wantNudges(1)
+					f.wantRecorded(w.stateFile, key, true)
+					f.wantPending(w.pendingFile, key, false)
+					f.run(w.script)
+					f.wantNudges(1)
+				})
+			})
+		}
+	}
+}
+
+// Queuing the pairs of a failed read adds to the waiting list: a pair already
+// waiting keeps its place.
+func TestNudgeOnRouteFailedReadKeepsPairsAlreadyWaiting(t *testing.T) {
+	f := newOrderFake(t)
+	f.answer("events", routeEvent(1, "ga-old", "worker-1"))
+	f.answer("ready", readyList())
+	f.run(nudgeOnRouteScriptPath)
+	f.wantPending(routePendingFile, "ga-old|worker-1", true)
+
+	f.answer("events", routeEvent(2, "ga-dep", "worker-1"))
+	f.answer("ready.fail", "")
+	f.run(nudgeOnRouteScriptPath)
+	f.wantNudges(0)
+	f.wantPending(routePendingFile, "ga-old|worker-1", true)
+	f.wantPending(routePendingFile, "ga-dep|worker-1", true)
+}
+
+// A first run on damaged state records the routings it sees without nudging, so
+// a failed read there queues nothing that would be nudged later.
+func TestNudgeOnRouteFailedReadQueuesNothingWhileSeeding(t *testing.T) {
+	f := newOrderFake(t)
+	f.seed(routeStateFile, "\n")
+	f.answer("events", routeEvent(1, "ga-dep", "worker-1"))
+	f.answer("ready.fail", "")
+	outcome := emptyOutcomeFile(t)
+	f.run(nudgeOnRouteScriptPath, orders.ExecOutcomeFileEnv+"="+outcome)
+	f.wantNudges(0)
+	f.wantPending(routePendingFile, "ga-dep|worker-1", false)
+	if got, declared := readOutcome(t, outcome); !declared || got.Outcome != orders.ExecOutcomeSkipped {
+		t.Fatalf("outcome = %+v (declared %v), want skipped", got, declared)
+	}
+
+	if err := os.RemoveAll(filepath.Join(f.dir, "ready.fail")); err != nil {
+		t.Fatalf("restore ready: %v", err)
+	}
+	f.answer("ready", readyList("ga-dep"))
+	f.run(nudgeOnRouteScriptPath)
+	f.wantNudges(0)
+	f.wantRecorded(routeStateFile, "ga-dep|worker-1", true)
+}

@@ -4,13 +4,22 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
@@ -512,4 +521,201 @@ func TestWorkNoticeReadStaysInsideTheHookDeadline(t *testing.T) {
 	if took := time.Since(start); took > workNoticeHookReadMax {
 		t.Fatalf("read waited %s", took)
 	}
+}
+
+// A ready read that outlasts its share of a hook's time holds the notice like a
+// read that fails.
+func TestJointNudge_TimedOutReadyReadKeepsTheNoticeQueued(t *testing.T) {
+	j := newQueuedJointNudgeCity(t)
+	seat := j.seatWithActivity(time.Hour)
+	_, id := j.queuedWorkNotice(seat)
+
+	release := make(chan struct{})
+	previous := workNoticeReadyRows
+	workNoticeReadyRows = func(string) ([]readywork.ReadyBead, error) {
+		<-release
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		close(release)
+		workNoticeReadyRows = previous
+	})
+	// The margin is at most hookDeadlineArchiveMarginMax, so this leaves about
+	// a second for the read.
+	t.Setenv(hookDeadlineEnv, hookDeadlineEnvValue(time.Now().Add(hookDeadlineArchiveMarginMax+time.Second)))
+	j.deliverQueued(seat)
+
+	if n := j.typed(seat); n != 0 {
+		t.Fatalf("typed %d times for a read that never answered, want 0", n)
+	}
+	j.wantQueued(1)
+	if item := j.queued()[0]; item.Attempts != 0 || time.Until(item.DeliverAfter) < workNoticeRetryAfter/2 {
+		t.Fatalf("held back notice = %+v, want uncharged and delayed", item)
+	}
+	j.wantNoticeState(id, nudgeNoticeQueued)
+}
+
+// readyFrom sets where `gc ready`, and so delivery, gets its rows: "in-process",
+// "controller", or "failing controller". It returns the count of ready reads
+// the controller was asked for.
+func (j *jointNudgeCity) readyFrom(source string) *atomic.Int32 {
+	j.t.Helper()
+	asked := &atomic.Int32{}
+	client, reason := (*api.Client)(nil), "controller-down"
+	if source != "in-process" {
+		var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "unavailable", http.StatusInternalServerError)
+		})
+		if source == "controller" {
+			cfg, err := loadCityConfigForEditFS(fsys.OSFS{}, filepath.Join(j.cityPath, "city.toml"))
+			if err != nil {
+				j.t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			j.t.Cleanup(cancel)
+			cs := newControllerState(ctx, cfg, j.sp, events.NewFake(), charCityName, j.cityPath)
+			handler = api.NewSupervisorMux(&singleCityStateResolver{state: cs}, nil, false, "test", "", time.Now()).WithAnyHostAllowed().Handler()
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/work/ready") {
+				asked.Add(1)
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		j.t.Cleanup(srv.Close)
+		client, reason = api.NewCityScopedClient(srv.URL, charCityName), ""
+	}
+	previous := readyAPIClient
+	readyAPIClient = func(string) (*api.Client, string) { return client, reason }
+	j.t.Cleanup(func() { readyAPIClient = previous })
+	return asked
+}
+
+// queuedWorkNotice gets the route order to queue a work notice for seat, and
+// returns the notice's bead and id.
+func (j *jointNudgeCity) queuedWorkNotice(seat beads.Bead) (beads.Bead, string) {
+	j.t.Helper()
+	work := j.create(routedWork("A"))
+	j.readyNow()
+	j.fire(seat, jointBeadEvent(j.t, events.BeadUpdated, work))
+	j.wantQueued(1)
+	return work, j.queued()[0].ID
+}
+
+func (j *jointNudgeCity) wantNoticeState(id, want string) {
+	j.t.Helper()
+	got, err := nudgeNoticeStatuses(j.cityPath, []string{id}, time.Now())
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	if got[0].State != want {
+		j.t.Fatalf("notice status = %+v, want %s", got[0], want)
+	}
+}
+
+// Delivery reads every ready row, however many sort before the notice's bead:
+// from the controller, in-process, and in-process when the controller's read
+// fails.
+func TestJointNudge_NoticeForWorkPast100ReadyRowsIsDelivered(t *testing.T) {
+	for _, source := range []string{"in-process", "controller", "failing controller"} {
+		t.Run(source, func(t *testing.T) {
+			j := newQueuedJointNudgeCity(t)
+			seat := j.seatWithActivity(time.Hour)
+			first := 0
+			for range 120 {
+				j.create(beads.Bead{Title: "other ready work", Type: "task", Priority: &first})
+			}
+			work, id := j.queuedWorkNotice(seat)
+			var listed []beads.Bead
+			if err := json.Unmarshal([]byte(j.realReady()), &listed); err != nil {
+				t.Fatal(err)
+			}
+			if at := slices.IndexFunc(listed, func(b beads.Bead) bool { return b.ID == work.ID }); at <= 100 {
+				t.Fatalf("the notice's bead is row %d of %d in the ready read, want past 100", at, len(listed))
+			}
+			asked := j.readyFrom(source)
+			_, answered := readyThroughController(j.cityPath, readywork.Query{}, io.Discard)
+			if answered != (source == "controller") {
+				t.Fatalf("controller answered = %v", answered)
+			}
+
+			before := asked.Load()
+			j.deliverQueued(seat)
+			if n := j.typed(seat); n != 1 {
+				t.Fatalf("typed %d times, want the notice delivered", n)
+			}
+			j.wantQueued(0)
+			j.wantNoticeState(id, nudgeNoticeDelivered)
+			if source != "in-process" && asked.Load() == before {
+				t.Fatal("delivery did not ask the controller")
+			}
+		})
+	}
+}
+
+// One rig's store cannot be read while the city's store answers. That fails the
+// whole ready read: the notice is not withdrawn as if its bead were gone, nobody
+// is woken, and it is delivered once the rig reads again.
+func TestJointNudge_PartialReadyReadKeepsTheNoticeQueued(t *testing.T) {
+	j := newQueuedJointNudgeCity(t)
+	seat := j.seatWithActivity(time.Hour)
+	_, id := j.queuedWorkNotice(seat)
+	j.readyFrom("in-process")
+
+	rig := filepath.Join(j.cityPath, "rigs", "broken")
+	if err := os.MkdirAll(rig, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureScopedFileStoreLayout(j.cityPath); err != nil {
+		t.Fatal(err)
+	}
+	// `.gc` as a regular file: every path under it is ENOTDIR.
+	broken := filepath.Join(rig, ".gc")
+	if err := os.WriteFile(broken, []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	toml, err := os.ReadFile(filepath.Join(j.cityPath, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	toml = append(toml, "\n[[rigs]]\nname = \"broken\"\npath = "+strconv.Quote(rig)+"\n"...)
+	if err := os.WriteFile(filepath.Join(j.cityPath, "city.toml"), toml, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workNoticeReadyRows(j.cityPath); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("delivery read with an unreadable rig = %v, want its failure", err)
+	}
+
+	j.deliverQueued(seat)
+	if n := j.typed(seat); n != 0 {
+		t.Fatalf("typed %d times on a partial read, want 0", n)
+	}
+	j.wantQueued(1)
+	j.wantNoticeState(id, nudgeNoticeQueued)
+	// Holding it back does not extend its life.
+	later, err := nudgeNoticeStatuses(j.cityPath, []string{id}, time.Now().Add(nudgequeue.WorkNoticeTTL+time.Minute))
+	if err != nil || later[0].State != nudgeNoticeExpired {
+		t.Fatalf("held back notice past its TTL = %+v, %v; want expired", later, err)
+	}
+	if item := j.queued()[0]; item.Attempts != 0 || time.Until(item.DeliverAfter) < workNoticeRetryAfter/2 {
+		t.Fatalf("held back notice = %+v, want uncharged and delayed", item)
+	}
+
+	if err := os.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePersistedScopeLocalFileStore(rig); err != nil {
+		t.Fatal(err)
+	}
+	if err := nudgequeue.WithState(j.cityPath, func(state *nudgequeue.State) error {
+		state.Pending[0].DeliverAfter = time.Now().Add(-time.Second)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j.deliverQueued(seat)
+	if n := j.typed(seat); n != 1 {
+		t.Fatalf("typed %d times, want the notice once every rig reads", n)
+	}
+	j.wantNoticeState(id, nudgeNoticeDelivered)
 }
