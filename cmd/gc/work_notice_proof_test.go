@@ -481,3 +481,35 @@ func TestAnnouncedNoticeWork(t *testing.T) {
 		}
 	}
 }
+
+// A hook's output is lost when the process overruns, and the mail claimed with
+// a work notice with it: the ready read gets only part of the hook's time.
+func TestWorkNoticeReadStaysInsideTheHookDeadline(t *testing.T) {
+	release := make(chan struct{})
+	previous := workNoticeReadyRows
+	workNoticeReadyRows = func(string) ([]readywork.ReadyBead, error) {
+		<-release
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		close(release)
+		workNoticeReadyRows = previous
+	})
+
+	// Already too little time left to start a read.
+	t.Setenv(hookDeadlineEnv, hookDeadlineEnvValue(time.Now()))
+	if _, err := boundedWorkNoticeReadyRows("city"); err == nil {
+		t.Fatal("read with no hook time left succeeded")
+	}
+
+	// The margin is at most hookDeadlineArchiveMarginMax, so this leaves about
+	// a second for the read.
+	t.Setenv(hookDeadlineEnv, hookDeadlineEnvValue(time.Now().Add(hookDeadlineArchiveMarginMax+time.Second)))
+	start := time.Now()
+	if _, err := boundedWorkNoticeReadyRows("city"); err == nil {
+		t.Fatal("a read that never answers succeeded")
+	}
+	if took := time.Since(start); took > workNoticeHookReadMax {
+		t.Fatalf("read waited %s", took)
+	}
+}

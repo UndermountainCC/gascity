@@ -177,7 +177,8 @@ A nudge can wait in the queue before it arrives, so `gc` applies the same rule
 again when it delivers a work notice: the bead must still be in `gc ready`,
 pass `work_hold`, and be unassigned or assigned to that session. Otherwise the
 notice is withdrawn and wakes nobody. A notice whose bead cannot be read stays
-queued and is tried again after 30 seconds, until it expires. `gc` evaluates the
+queued and is tried again after 30 seconds, until it expires. Inside a hook the
+read gets at most 5 seconds of the hook's time. `gc` evaluates the
 `work_hold.jq` built into it, so a city that overrides the file changes only
 what the orders send.
 

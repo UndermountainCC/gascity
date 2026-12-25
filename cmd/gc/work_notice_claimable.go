@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -31,6 +32,41 @@ const workNoticeRetryAfter = 30 * time.Second
 // against: every row `gc ready` lists for the city.
 var workNoticeReadyRows = func(cityPath string) ([]readywork.ReadyBead, error) {
 	return readCityReadyRows(cityPath, readyFlags{}, io.Discard)
+}
+
+// workNoticeHookReadMax bounds the ready read inside a hook. A hook that
+// overruns loses its output, and the items claimed with the notice then wait
+// out their lease.
+const workNoticeHookReadMax = 5 * time.Second
+
+// boundedWorkNoticeReadyRows is workNoticeReadyRows, inside a hook given at
+// most workNoticeHookReadMax of the time the hook has left. A read that runs
+// over is abandoned and reported as failed.
+func boundedWorkNoticeReadyRows(cityPath string) ([]readywork.ReadyBead, error) {
+	read := workNoticeReadyRows
+	end, inHook := hookWorkEnd()
+	if !inHook {
+		return read(cityPath)
+	}
+	limit := min(workNoticeHookReadMax, time.Until(end))
+	if limit <= 0 {
+		return nil, errors.New("no hook time left for the ready read")
+	}
+	type answer struct {
+		rows []readywork.ReadyBead
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		rows, err := read(cityPath)
+		done <- answer{rows, err}
+	}()
+	select {
+	case got := <-done:
+		return got.rows, got.err
+	case <-time.After(limit):
+		return nil, fmt.Errorf("ready read did not finish in %s of the hook's time", limit)
+	}
 }
 
 // workHoldCode is the pack's work_hold, compiled once.
@@ -95,7 +131,7 @@ func holdBackWorkNotices(target nudgeTarget, sessFront *session.Store, items []q
 	if !slices.ContainsFunc(items, func(item queuedNudge) bool { return nudgequeue.IsWorkNotice(item) && item.Work != nil }) {
 		return items, nil
 	}
-	rows, readErr := workNoticeReadyRows(target.cityPath)
+	rows, readErr := boundedWorkNoticeReadyRows(target.cityPath)
 	kept := make([]queuedNudge, 0, len(items))
 	withdrawn := make(map[string][]queuedNudge)
 	var unread []string
