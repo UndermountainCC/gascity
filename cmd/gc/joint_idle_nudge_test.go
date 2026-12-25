@@ -569,6 +569,7 @@ func jointAnnouncements(t *testing.T) map[string]jointAnnouncement {
 			}
 			j.answer("up-"+jointBlocker, string(rows))
 			j.answer("ready", string(rows))
+			j.fixtureBead(dep)
 			return jointBeadEvent(t, events.BeadClosed, beads.Bead{ID: jointBlocker, Status: "closed"})
 		}
 	}
@@ -579,6 +580,7 @@ func jointAnnouncements(t *testing.T) map[string]jointAnnouncement {
 			t.Fatal(err)
 		}
 		j.answer("ready", string(rows))
+		j.fixtureBead(b)
 		return jointBeadEvent(t, events.BeadUpdated, b)
 	}
 	return map[string]jointAnnouncement{
