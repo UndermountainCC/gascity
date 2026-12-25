@@ -468,6 +468,17 @@ func jointBeadEvent(t *testing.T, typ string, b beads.Bead) events.Event {
 	return events.Event{Type: typ, Actor: "test", Subject: b.ID, Payload: payload}
 }
 
+// storeReadyBead also stores a bead the stub's `ready` answer lists, where a
+// queued notice for it is delivered by the real code, which reads the store. A
+// live nudge never reads it, and a stored bead assigned to the seat would hold
+// back the controller's own nudge.
+func (j *jointNudgeCity) storeReadyBead(b beads.Bead) {
+	j.t.Helper()
+	if j.live {
+		j.fixtureBead(b)
+	}
+}
+
 // jointAnnouncement is one way an order learns of work for the seat.
 type jointAnnouncement struct {
 	order, pair, pending string
@@ -569,7 +580,7 @@ func jointAnnouncements(t *testing.T) map[string]jointAnnouncement {
 			}
 			j.answer("up-"+jointBlocker, string(rows))
 			j.answer("ready", string(rows))
-			j.fixtureBead(dep)
+			j.storeReadyBead(dep)
 			return jointBeadEvent(t, events.BeadClosed, beads.Bead{ID: jointBlocker, Status: "closed"})
 		}
 	}
@@ -580,7 +591,7 @@ func jointAnnouncements(t *testing.T) map[string]jointAnnouncement {
 			t.Fatal(err)
 		}
 		j.answer("ready", string(rows))
-		j.fixtureBead(b)
+		j.storeReadyBead(b)
 		return jointBeadEvent(t, events.BeadUpdated, b)
 	}
 	return map[string]jointAnnouncement{
@@ -1289,6 +1300,7 @@ func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
 					t.Fatal(err)
 				}
 				j.answer("ready", string(rows))
+				j.storeReadyBead(b)
 				j.fire(seat, jointBeadEvent(t, events.BeadUpdated, b))
 				j.wantScriptNudges(2, seat)
 			}
