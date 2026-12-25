@@ -28,7 +28,7 @@ type unnamedDemandCity struct {
 	cityPath  string
 	countFile string
 	cfg       *config.City
-	store     *beads.MemStore
+	store     beads.Store
 	sp        *runtime.Fake
 	log       bytes.Buffer // controller stdout
 }
