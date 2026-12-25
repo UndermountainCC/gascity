@@ -148,12 +148,12 @@ func (c *unnamedDemandCity) tick() {
 	cr.beadReconcileTick(context.Background(), newSeatWork(cr.workLegs()), result, cr.loadSessionBeadSnapshot(), nil, false)
 }
 
-// elapse moves the backstop's persisted pacing for seat, and the delivery stamp
+// elapse moves the backstop's persisted pacing for seat, and the delivery stamps
 // its nudge left, into the past by d.
 func (c *unnamedDemandCity) elapse(d time.Duration, seats ...beads.Bead) {
 	c.t.Helper()
 	for _, seat := range seats {
-		for _, key := range []string{"unnamed_demand_nudge_at", "last_nudge_delivered_at"} {
+		for _, key := range []string{"unnamed_demand_nudge_at", "last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
 			at := c.seat(seat).Metadata[key]
 			if at == "" {
 				continue

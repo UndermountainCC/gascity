@@ -4996,6 +4996,7 @@ gc session nudge <id-or-alias> <message...> [flags]
 | `--delivery` | string | `wait-idle` | delivery mode: immediate, wait-idle, or queue |
 | `--json` | bool |  | JSON output |
 | `--key` | string |  | idempotency key: while the op journal records this command (its [ops] content gate is auto or require, or [ops] authoritative lists message), rerunning with the same key reports the first run's outcome instead of acting again, except across a change to whether [ops] authoritative lists message, which refuses the rerun as a different request; ignored otherwise (default: a new key each run) |
+| `--work` | bool |  | the message only announces waiting work: where it must be queued, at most one such notice waits per session, for at most 10m |
 
 ## gc session peek
 

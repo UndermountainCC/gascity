@@ -16,6 +16,11 @@
 # target with no active session is nudged directly. Each session is woken at
 # most once per run.
 #
+# A session whose nudges are queued rather than typed answers with a work
+# notice (gc session nudge --work). Its pair is not sent yet: it waits in the
+# pending file with the notice until the session records a delivery, and is
+# sent again if the notice expires or gc reports that another one waits instead.
+#
 # A pair that cannot be sent yet waits in the order's pending file and is
 # retested by each later run of the order, whether or not the bead emits
 # another event. It leaves the list when it is sent, its bead is closed or
@@ -45,13 +50,16 @@ CLAIMABLE_READ=""
 # Why the claimable beads could not be read; empty while they have not failed.
 CLAIMABLE_ERROR=""
 # One row per active session, once read_sessions has succeeded:
-# idle|busy|unknown, name, template, alias, session_name, id ("-" when unset).
+# idle|busy|unknown, name, template, alias, session_name, id ("-" when unset),
+# and the epoch seconds of the last nudge delivered to it (0 when none).
 SESSIONS=""
 SESSIONS_READ=""
 SESSIONS_ERROR=""
 # Sessions and targets already nudged, or tried, by this run.
 WOKEN=" "
 NUDGED=0
+# The queued notices of the pair being sent: member -> {id, at, expires}.
+NOTICES='{}'
 RIGS_JSON=""
 RIGS_READ=""
 # Pairs waiting to be sent: key -> {bead, kind, target, message, since,
@@ -190,7 +198,7 @@ read_sessions() {
                 elif (now - $active) >= $quiet and (now - $nudged) >= $cooldown then "idle"
                 else "busy" end),
                ((.name // .id) | field), (.template | field), (.alias | field),
-               (.session_name | field), (.id | field)]
+               (.session_name | field), (.id | field), ($nudged // 0)]
             | @tsv')"; then
         SESSIONS=""
         SESSIONS_ERROR="gc session list failed"
@@ -215,8 +223,42 @@ was_woken() {
     return 1
 }
 
+# send_nudge MEMBER [rig args...] TARGET MESSAGE sends one work nudge. It
+# succeeds when the nudge was delivered; 2 means gc queued a work notice, or
+# holds one already, which NOTICES records.
+send_nudge() {
+    local member="$1"
+    shift
+    local out notice at
+    at="$(date -u +%s)"
+    # exec: gc is the script's own child, as when its output is not read.
+    out="$(exec gc session nudge "$@" --work --json 2>/dev/null)" || return 1
+    notice="$(printf '%s' "$out" | jq -c "$WORK_NUDGE_JQ_UTC"'
+        .work_notice? // empty | {id, added, expires: ((.expires_at | utc_epoch) // 0)}' 2>/dev/null)" || notice=""
+    [ -n "$notice" ] || return 0
+    NOTICES="$(printf '%s' "$NOTICES" | jq -c --arg m "$member" --argjson at "$at" --argjson n "$notice" '
+        if $n.added then .[$m] = {id: $n.id, at: $at, expires: $n.expires}
+        elif .[$m] != null and .[$m].id != $n.id then del(.[$m])
+        else . end')"
+    return 2
+}
+
+# notice_delivered succeeds when a member of NOTICES has had a nudge delivered
+# since its notice was queued.
+notice_delivered() {
+    local member at
+    while IFS=$'\t' read -r member at; do
+        [ -n "$member" ] || continue
+        awk -F'\t' -v m="$member" -v at="$at" \
+            '($2 == m || $3 == m || $4 == m || $5 == m || $6 == m) && $7 + 0 >= at + 0 { found = 1 } END { exit !found }' \
+            <<<"$SESSIONS" && return 0
+    done <<<"$(printf '%s' "$NOTICES" | jq -r 'to_entries[] | [.key, .value.at] | @tsv')"
+    return 1
+}
+
 # nudge_work_target route|assignee TARGET MESSAGE [rig args...] wakes what
-# TARGET names, and succeeds when a nudge was delivered. A multi-session pool
+# TARGET names, and succeeds when a nudge was delivered. While NOTICES names a
+# listed member of a pool, only those members are asked again. A multi-session pool
 # routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
 # which is the members' `template`, not a session name, and `gc session nudge`
 # cannot target it: each idle member is nudged. Anything else is one session,
@@ -226,19 +268,22 @@ was_woken() {
 nudge_work_target() {
     local kind="$1" target="$2" message="$3"
     shift 3
-    local rows="" state member
+    local rows="" state member noticed rc
     local sent=1
     read_sessions || return 1
     if [ "$kind" = "route" ]; then
         rows="$(session_rows template "$target")"
         if [ -n "$rows" ]; then
+            noticed="$(printf '%s' "$NOTICES" | jq -r 'keys[]')"
+            grep -Fxq -f <(cut -f2 <<<"$rows") <<<"$noticed" || noticed=""
             while IFS=$'\t' read -r state member; do
                 [ "$state" = "idle" ] || continue
                 ! was_woken "$member" || continue
-                if gc session nudge "$member" "$message" >/dev/null 2>&1; then
-                    WOKEN="$WOKEN$member "
-                    sent=0
-                fi
+                [ -z "$noticed" ] || grep -Fxq -- "$member" <<<"$noticed" || continue
+                rc=0
+                send_nudge "$member" "$member" "$message" || rc=$?
+                [ "$rc" -eq 1 ] || WOKEN="$WOKEN$member "
+                [ "$rc" -ne 0 ] || sent=0
             done <<<"$rows"
             return "$sent"
         fi
@@ -257,12 +302,15 @@ nudge_work_target() {
     fi
     # One attempt per target per run, delivered or not.
     WOKEN="$WOKEN$target "
-    gc session nudge "$@" "$target" "$message" >/dev/null 2>&1 || return 1
+    rc=0
+    send_nudge "$target" "$@" "$target" "$message" || rc=$?
+    [ "$rc" -ne 1 ] || return 1
     if [ -n "$rows" ]; then
         while IFS=$'\t' read -r state member; do
             WOKEN="$WOKEN$member "
         done <<<"$rows"
     fi
+    return "$((rc == 0 ? 0 : 1))"
 }
 
 # load_pending FILE sets PENDING to the waiting pairs FILE holds.
@@ -323,7 +371,7 @@ pending_lose() {
 # each send, so a run the order timeout kills does not repeat it.
 pending_process() {
     local state_file="$1" retention="$2"
-    local rows key bead kind target expired warned message
+    local rows key bead kind target expired warned message before sent
     rows="$(printf '%s' "$PENDING" | jq -r --argjson keep "$retention" '
         to_entries | sort_by(.value.since, .key)[]
         | [.key, .value.bead, .value.kind, .value.target,
@@ -356,10 +404,30 @@ pending_process() {
             pending_drop "$key"
             continue
         fi
-        if [ "$kind" = "assignee" ]; then
-            nudge_work_target assignee "$target" "$message" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} || continue
-        else
-            nudge_work_target route "$target" "$message" || continue
+        before="$(printf '%s' "$PENDING" | jq -c --arg k "$key" '.[$k].notices // {}')"
+        NOTICES="$before"
+        sent=""
+        if [ "$NOTICES" != "{}" ] && read_sessions; then
+            if notice_delivered; then
+                sent=1
+            else
+                NOTICES="$(printf '%s' "$NOTICES" | jq -c 'with_entries(select(.value.expires > now))')"
+            fi
+        fi
+        if [ -z "$sent" ]; then
+            if [ "$kind" = "assignee" ]; then
+                ! nudge_work_target assignee "$target" "$message" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} || sent=1
+            else
+                ! nudge_work_target route "$target" "$message" || sent=1
+            fi
+        fi
+        if [ -z "$sent" ]; then
+            # Saved at once, so a run the order timeout kills still knows them.
+            if [ "$NOTICES" != "$before" ]; then
+                pending_edit --arg k "$key" --argjson n "$NOTICES" '.[$k].notices = $n'
+                save_pending
+            fi
+            continue
         fi
         state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         save_state "$state_file"

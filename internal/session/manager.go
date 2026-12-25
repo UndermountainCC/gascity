@@ -79,6 +79,12 @@ const LabelSession = "gc:session"
 // the wall-clock time of the most recent successful nudge delivery.
 const MetadataLastNudgeDeliveredAt = "last_nudge_delivered_at"
 
+// MetadataLastWorkNudgeDeliveredAt is the session-bead metadata key that
+// records when a notice of waiting work last reached the session, from the
+// controller or from the nudge queue. A queued work notice it makes redundant
+// is withdrawn; other deliveries (mail, a user's message) leave it alone.
+const MetadataLastWorkNudgeDeliveredAt = "last_work_nudge_delivered_at"
+
 // MetadataRuntimeThreadID and MetadataRuntimeProjectID record, for a runtime
 // that hosts the session in a thread of its own ([runtime.SessionBinding]),
 // the thread and the project that scopes it, as of the last confirmed start

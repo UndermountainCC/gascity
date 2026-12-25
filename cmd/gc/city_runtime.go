@@ -3741,6 +3741,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 			draining: func(id string) bool {
 				return cr.sessionDrains != nil && cr.sessionDrains.get(id) != nil
 			},
+			noticeQueued: queuedWorkNotices(cr.cityPath, time.Now(), cr.stdout),
 		}, time.Now(), cr.stdout)
 		nudgeStalledPoolContinuations(
 			cr.sp,

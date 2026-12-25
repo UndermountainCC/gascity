@@ -60,6 +60,9 @@ type unnamedDemand struct {
 	holdsWork func(sessionBead beads.Bead) (bool, error)
 	// draining reports a session the controller is draining.
 	draining func(sessionID string) bool
+	// noticeQueued reports a work notice waiting in the nudge queue for the
+	// session (queuedWorkNotices); nil reports none.
+	noticeQueued func(sessionID, continuationEpoch string) bool
 }
 
 // unnamedDemandSeatWork is unnamedDemand.holdsWork over legs, the tick's work
@@ -107,7 +110,10 @@ func nudgeUnnamedPoolDemand(
 		poolClaimBackstop: poolClaimBackstop{cfg: cfg, sp: sp, now: now, stdout: stdout, unnamed: true},
 		demand:            demand,
 		spent:             unnamedDemandSpent(sp, cfg, sessionBeads, now),
-		stamp:             func(sessionID string) { stampLastNudgeDeliveredAt(sessFront, sessionID, now) },
+		stamp: func(sessionID string) {
+			stampLastNudgeDeliveredAt(sessFront, sessionID, now)
+			stampLastWorkNudgeDeliveredAt(sessFront, sessionID, now)
+		},
 	})
 }
 
@@ -154,7 +160,7 @@ type unnamedDemandBackstop struct {
 	demand unnamedDemand
 	// spent is unnamedDemandSpent's count, plus each delivery this tick allows.
 	spent map[string]int
-	// stamp records a delivered nudge in the session's last_nudge_delivered_at.
+	// stamp records a delivered nudge in the session's delivery stamps.
 	stamp func(sessionID string)
 }
 
@@ -225,8 +231,8 @@ func (p unnamedDemandBackstop) state(s beads.Bead, _ backstopTarget) (same bool,
 // revalidate confirms, immediately before an attempt is reserved, that the count
 // still has a nudge to give, that the seat is quiet (boundedBusyHold, the claim
 // backstop's test), that no other delivery or claim nudge reached it within the
-// current grace or backoff, that no interaction is pending on it, and that it
-// holds no work by a live read. Only a seat that passes takes from the count, so
+// current grace or backoff, that no work notice waits in the queue for it, that
+// no interaction is pending on it, and that it holds no work by a live read. Only a seat that passes takes from the count, so
 // one that cannot be nudged leaves it to the next.
 func (p unnamedDemandBackstop) revalidate(s beads.Bead, sessName string, _ backstopTarget) (backstopResolution, string) {
 	template, count, _ := p.count(s)
@@ -245,6 +251,9 @@ func (p unnamedDemandBackstop) revalidate(s beads.Bead, sessName string, _ backs
 		if at := parseRFC3339OrZero(s.Metadata[key]); !at.IsZero() && p.now.Sub(at) < window {
 			return backstopResolutionHold, ""
 		}
+	}
+	if p.demand.noticeQueued != nil && p.demand.noticeQueued(s.ID, s.Metadata["continuation_epoch"]) {
+		return backstopResolutionHold, "" // the queue delivers this news
 	}
 	if pendingInteractionBlocked(p.sp, sessName) {
 		return backstopResolutionHold, backstopHoldPendingInteraction

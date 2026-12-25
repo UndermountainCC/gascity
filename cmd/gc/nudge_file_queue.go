@@ -630,6 +630,11 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 		if queuedNudgeExists(state, item.ID) {
 			return nil
 		}
+		if nudgequeue.IsWorkNotice(item) {
+			if live, ok := waitingWorkNotice(*state, item.SessionID, item.ContinuationEpoch, now); ok {
+				return &queuedWorkNoticeError{live: live}
+			}
+		}
 		if err := dropRetiredDebtsOnShadow(state, item, clk.Now()); err != nil {
 			return err
 		}
