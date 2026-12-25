@@ -149,7 +149,21 @@ if [ -z "$PAIRS" ] && [ "$PENDING" = "{}" ]; then
 fi
 
 if ! read_claimable; then
-    # Keep the seq mark and the state, so the next run reads these events again.
+    # Keep the seq mark and the state, so the next run reads these events again,
+    # and queue the new pairs: a read that stays broken can outlast WINDOW. Not
+    # while seeding, whose pairs may have been nudged already.
+    if [ -z "$SEEDING" ]; then
+        while IFS="$(printf '\t')" read -r bead_id routed_to status; do
+            if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
+            key="$bead_id|$routed_to"
+            if ! state_has "$key" && waiting_status "$status"; then
+                pending_add "$key" "$bead_id" route "$routed_to" "$NUDGE_MESSAGE"
+            fi
+        done <<EOF
+$PAIRS
+EOF
+        save_pending
+    fi
     echo "nudge-on-route: $CLAIMABLE_ERROR; no routing was nudged (will retry next run)" >&2
     order_outcome_set skipped "$CLAIMABLE_ERROR"
     order_outcome_write

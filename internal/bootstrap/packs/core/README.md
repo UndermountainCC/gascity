@@ -171,7 +171,9 @@ Both work nudges above follow `assets/scripts/work_nudge.sh`.
 and its `hold.until` metadata is absent, empty or past. `hold.until` is a UTC
 timestamp (`2006-01-02T15:04:05Z`); any other value holds the bead, and is
 logged once. A `gc ready` read that fails sends nothing and declares the run
-skipped. The hold rule is `assets/scripts/work_hold.jq`.
+skipped; the pairs that run saw wait for a later one, even when the read stays
+broken past the event window (a first run over damaged state excepted: it only
+records what it sees). The hold rule is `assets/scripts/work_hold.jq`.
 
 A nudge can wait in the queue before it arrives, so `gc` applies the same rule
 again when it delivers a work notice: the bead must still be in `gc ready`,
