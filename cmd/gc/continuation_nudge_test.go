@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -1868,5 +1870,58 @@ func TestWorkNoticeHoldsTheContinuationBackstopAndIsStampedByIt(t *testing.T) {
 		if got[key] != due.Format(time.RFC3339) {
 			t.Fatalf("%s = %q, want the delivery at %s", key, got[key], due.Format(time.RFC3339))
 		}
+	}
+}
+
+// Rule 2: a work notice another sender delivered is one of the continuation
+// backstop's three, unless the seat has claimed something since it.
+func TestWorkNoticeCountsAsAContinuationBackstopAttempt(t *testing.T) {
+	const half, minute = 30 * time.Second, time.Minute
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name          string
+		before, after []time.Duration
+		claimed       bool
+		nextStep      time.Duration
+		nudged        []string
+	}{
+		{name: "no other sender", nudged: []string{"1m30s", "4m30s", "7m30s"}},
+		{name: "another sender before the first look", before: []time.Duration{0}, nudged: []string{"3m0s", "6m0s"}},
+		{name: "another sender in the second of the first look", after: []time.Duration{0}, nudged: []string{"3m0s", "6m0s"}},
+		{name: "another sender ahead of a due retry", before: []time.Duration{4*minute + half}, nudged: []string{"1m30s", "7m30s"}},
+		{name: "claimed since", before: []time.Duration{0}, claimed: true, nudged: []string{"3m0s", "6m0s", "9m0s"}},
+		{name: "the next step starts its own run", before: []time.Duration{0}, nextStep: 7 * minute, nudged: []string{"3m0s", "6m0s", "9m0s", "12m0s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := continuationRunningFake(t, "session-a")
+			seat := continuationPoolSession("session-bead-a", "session-a")
+			store := beads.NewMemStoreFrom(0, []beads.Bead{seat}, nil)
+			candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", "session-a")}
+			var out bytes.Buffer
+			tick := func(at time.Time) {
+				nudgeStalledPoolContinuations(sp, continuationNudgeCfg(), store, []beads.Bead{mustGetTestBead(t, store, seat.ID)}, candidates, false, at, &out)
+			}
+			before := otherSenderTellsAt(t, store, seat.ID, tc.before...)
+			if tc.claimed {
+				tell := before[0]
+				before[0] = func(at time.Time) {
+					tell(at)
+					if _, err := sessionpkg.NewStore(beads.SessionStore{Store: store}).SetCurrentClaim(seat.ID, "ga-other"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.nextStep > 0 {
+				before[tc.nextStep] = func(time.Time) {
+					candidates = []ContinuationClaimCandidate{validContinuationCandidate("step-b", "session-a")}
+				}
+			}
+
+			got := backstopRun(sp, base, 15*minute, before, otherSenderTellsAt(t, store, seat.ID, tc.after...), tick)
+
+			if !slices.Equal(got, tc.nudged) {
+				t.Fatalf("backstop nudged at %v, want %v", got, tc.nudged)
+			}
+		})
 	}
 }

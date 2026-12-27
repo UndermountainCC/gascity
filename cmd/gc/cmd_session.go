@@ -3247,6 +3247,7 @@ func newSessionNudgeCmd(stdout, stderr io.Writer) *cobra.Command {
 	var since int64
 	var poolMaxTold int
 	var unlessClaim string
+	var toldSince int64
 	cmd := &cobra.Command{
 		Use:   "nudge <id-or-alias> <message...>",
 		Short: "Send a text message to a running session",
@@ -3287,6 +3288,10 @@ cannot be written is refused.`,
 				fmt.Fprintln(stderr, "gc session nudge: --unless-claim needs --work") //nolint:errcheck // best-effort stderr
 				return errExit
 			}
+			if toldSince < 0 || (toldSince > 0 && !work) {
+				fmt.Fprintln(stderr, "gc session nudge: --told-since needs --work and an epoch second of 0 or more") //nolint:errcheck // best-effort stderr
+				return errExit
+			}
 			var ref *nudgequeue.WorkRef
 			if beadID != "" {
 				if !work {
@@ -3298,7 +3303,7 @@ cannot be written is refused.`,
 					ref.HoldLabels = strings.Split(holdLabels, ",")
 				}
 			}
-			limits := workNoticeFlags{poolMaxTold: poolMaxTold}
+			limits := workNoticeFlags{poolMaxTold: poolMaxTold, toldSince: toldSince}
 			if claimSet {
 				limits.unlessClaim = &unlessClaim
 			}
@@ -3318,6 +3323,7 @@ cannot be written is refused.`,
 	cmd.Flags().Int64Var(&since, "since", 0, "with --bead, the epoch second the bead started waiting to be announced")
 	cmd.Flags().IntVar(&poolMaxTold, "pool-max-told", 0, "with --work, hold the notice while this many other sessions of the target's pool are answering one (0: no pool limit)")
 	cmd.Flags().StringVar(&unlessClaim, "unless-claim", "", "with --work, hold the notice while the session's claimed bead is still this one (empty: while it has claimed none)")
+	cmd.Flags().Int64Var(&toldSince, "told-since", 0, "with --work, hold the notice if a work notice reached the pool session at or after this epoch second and it has claimed nothing since (0: off)")
 	return cmd
 }
 
@@ -3678,6 +3684,9 @@ type workNoticeFlags struct {
 	// unlessClaim is --unless-claim, the claimed bead that holds the notice
 	// while the seat still has it; nil when the flag is not given.
 	unlessClaim *string
+	// toldSince is --told-since, the epoch second since which a delivered work
+	// notice holds this one (0: off).
+	toldSince int64
 }
 
 // runSessionNudge is cmdSessionNudge for a message that, with work, only
@@ -3708,6 +3717,7 @@ func runSessionNudge(args []string, delivery nudgeDeliveryMode, key string, work
 	targetInfo.workRef = ref
 	targetInfo.poolMaxTold = limits.poolMaxTold
 	targetInfo.unlessClaim = limits.unlessClaim
+	targetInfo.toldSince = limits.toldSince
 	return deliverSessionNudge(targetInfo, message, delivery, key, jsonOutput, stdout, stderr)
 }
 

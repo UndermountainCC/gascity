@@ -180,6 +180,9 @@ type nudgeTarget struct {
 	// unlessClaim is --unless-claim: a work notice is held while the seat's
 	// claimed bead is still this one; nil holds nothing.
 	unlessClaim *string
+	// toldSince is --told-since: a work notice is held when one reached the
+	// seat at or after this epoch second and it has claimed nothing since.
+	toldSince int64
 	// workClaim is the bead the seat of a work notice had claimed when it was
 	// sent, "" for none.
 	workClaim string
@@ -1514,7 +1517,7 @@ func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.
 	// repeats until a seat claims must be held on every path.
 	if target.workNotice && store != nil &&
 		readWorkClaim(&target, cliSessionFrontDoor(store, target.cfg, target.cityPath), stderr) {
-		return writeHeldSessionNudge(target, workNoticeHeldTold, jsonOutput, stdout, stderr)
+		return writeHeldSessionNudge(target, sessionNudgeHeldNotice{Held: workNoticeHeldTold}, jsonOutput, stdout, stderr)
 	}
 	if handled, code := deliverSessionNudgeLane(target, store, sp, message, mode, key, jsonOutput, stdout, stderr); handled {
 		return code
@@ -1522,10 +1525,10 @@ func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.
 	// Asked before the op starts: a held notice is neither recorded nor sent.
 	release := func() {}
 	if target.workNotice && store != nil {
-		var held workNoticeHold
-		release, held = reserveSessionWorkNotice(target, cliSessionFrontDoor(store, target.cfg, target.cityPath), mode, stderr)
-		if held != "" {
-			return writeHeldSessionNudge(target, held, jsonOutput, stdout, stderr)
+		var notice sessionNudgeHeldNotice
+		release, notice = reserveSessionWorkNotice(target, cliSessionFrontDoor(store, target.cfg, target.cityPath), mode, stderr)
+		if notice.Held != "" {
+			return writeHeldSessionNudge(target, notice, jsonOutput, stdout, stderr)
 		}
 	}
 	op, start := startSessionNudgeOp(target, store, message, mode, key, jsonOutput, stdout, stderr)

@@ -302,6 +302,9 @@ type poolContinuationBackstop struct {
 	limit    *workNoticeLimit
 }
 
+// sharesRun implements backstopRunSharer.
+func (p poolContinuationBackstop) sharesRun() bool { return true }
+
 // reserveSend implements backstopSendLimit: a continuation is the seat's own
 // next step, so only the rule per seat applies.
 func (p poolContinuationBackstop) reserveSend(s beads.Bead, _ int, _ time.Time) (func(), workNoticeHold) {
@@ -624,6 +627,10 @@ func (p poolClaimBackstop) state(s beads.Bead, target backstopTarget) (same bool
 func (p poolClaimBackstop) content(s beads.Bead) string {
 	return stalledPoolClaimNudgeFor(p.cfg, s)
 }
+
+// sharesRun implements backstopRunSharer. The unnamed-demand backstop, which
+// embeds this type, counts other senders' notices itself (settle).
+func (p poolClaimBackstop) sharesRun() bool { return !p.unnamed }
 
 // reserveSend implements backstopSendLimit. The first notice of a trigger also
 // keeps to one told seat per trigger bound in the pool, and one spare, because

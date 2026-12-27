@@ -76,7 +76,7 @@ send() {
 nudge() {
     member="$3"
     if [ -e "$D/old-gc" ]; then
-        case "$*" in *--pool-max-told*|*--unless-claim*) echo 'unknown flag' >&2; exit 1 ;; esac
+        case "$*" in *--pool-max-told*|*--unless-claim*|*--told-since*) echo 'unknown flag' >&2; exit 1 ;; esac
     fi
     claim=""
     [ ! -f "$D/claim-$member" ] || claim="$(cat "$D/claim-$member")"

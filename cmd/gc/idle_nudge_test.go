@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
@@ -1399,4 +1402,226 @@ func TestWorkNoticeHoldsTheClaimBackstopAndIsStampedByIt(t *testing.T) {
 			t.Fatalf("%s = %q, want the delivery at %s", key, got[key], due.Format(time.RFC3339))
 		}
 	}
+}
+
+// backstopRun ticks a claim or continuation backstop every 30 s from base
+// through span and answers when it nudged session-a, as offsets from base.
+// before[d] runs just before the tick at d, after[d] just after it.
+func backstopRun(sp *runtime.Fake, base time.Time, span time.Duration, before, after map[time.Duration]func(time.Time), tick func(time.Time)) []string {
+	var nudged []string
+	sent := sp.CountCalls("Nudge", "session-a")
+	for d := time.Duration(0); d <= span; d += 30 * time.Second {
+		if f := before[d]; f != nil {
+			f(base.Add(d))
+		}
+		tick(base.Add(d))
+		if n := sp.CountCalls("Nudge", "session-a"); n != sent {
+			nudged, sent = append(nudged, d.String()), n
+		}
+		if f := after[d]; f != nil {
+			f(base.Add(d))
+		}
+	}
+	return nudged
+}
+
+// otherSenderTells records another sender's delivered work notice to seat.
+func otherSenderTells(t *testing.T, store beads.Store, seat string) func(time.Time) {
+	t.Helper()
+	return func(at time.Time) {
+		claim := mustGetTestBead(t, store, seat).Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]
+		if err := store.SetMetadataBatch(seat, map[string]string{
+			"last_work_nudge_delivered_at": at.Format(time.RFC3339),
+			"last_work_nudge_claim":        claim,
+			"work_nudge_reserved_at":       "",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// otherSenderTellsAt is a backstopRun hook map with otherSenderTells at each of
+// offsets.
+func otherSenderTellsAt(t *testing.T, store beads.Store, seat string, offsets ...time.Duration) map[time.Duration]func(time.Time) {
+	t.Helper()
+	m := make(map[time.Duration]func(time.Time), len(offsets))
+	for _, d := range offsets {
+		m[d] = otherSenderTells(t, store, seat)
+	}
+	return m
+}
+
+// claimRun is a claim backstop over seat, quiet throughout, with work-a and
+// work-b open. drained is the offset of the first drain request, -1 before it.
+type claimRun struct {
+	sp      *busyAtDeliveryProvider
+	store   beads.Store
+	seat    string
+	base    time.Time
+	drains  *drainRecorder
+	drained time.Duration
+	tick    func(time.Time)
+}
+
+func newClaimRun(t *testing.T, seat beads.Bead, base time.Time) *claimRun {
+	t.Helper()
+	work := []beads.Bead{{ID: "work-a", Status: "open"}, {ID: "work-b", Status: "open"}}
+	r := &claimRun{
+		sp:      &busyAtDeliveryProvider{Fake: runningIdleClaimFake(t, "session-a")},
+		store:   beads.NewMemStoreFrom(0, append([]beads.Bead{seat}, work...), nil),
+		seat:    seat.ID,
+		base:    base,
+		drains:  &drainRecorder{},
+		drained: -1,
+	}
+	var out bytes.Buffer
+	r.tick = func(at time.Time) {
+		r.sp.SetActivity("session-a", at.Add(-time.Hour))
+		nudgeStalledPoolClaims(r.sp, idleClaimTestCfg(), r.store, []beads.Bead{mustGetTestBead(t, r.store, r.seat)}, work, nil, at, liveClaimDrain(r.store, r.drains.request), &out)
+		if len(r.drains.ids) > 0 && r.drained < 0 {
+			r.drained = at.Sub(base)
+		}
+	}
+	return r
+}
+
+func (r *claimRun) want(t *testing.T, nudged []string, wantNudged []string, wantDrained time.Duration) {
+	t.Helper()
+	if !slices.Equal(nudged, wantNudged) || r.drained != wantDrained {
+		t.Fatalf("backstop nudged at %v and drained at %s, want %v and %s", nudged, r.drained, wantNudged, wantDrained)
+	}
+}
+
+// Rule 2: a work notice another sender delivered is one of the claim
+// backstop's three. A seat that never claims hears three in all, whoever sent
+// them, and is drained one backoff after the last.
+func TestWorkNoticeCountsAsAClaimBackstopAttempt(t *testing.T) {
+	const half, minute = 30 * time.Second, time.Minute
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	alone := []string{"1m30s", "4m30s", "7m30s"}
+	for _, tc := range []struct {
+		name          string
+		before, after []time.Duration
+		nudged        []string
+		drained       time.Duration
+	}{
+		{name: "no other sender", nudged: alone, drained: 10*minute + half},
+		{name: "another sender before the first look", before: []time.Duration{0}, nudged: []string{"3m0s", "6m0s"}, drained: 9 * minute},
+		{name: "another sender in the second of the first look", after: []time.Duration{0}, nudged: []string{"3m0s", "6m0s"}, drained: 9 * minute},
+		{name: "another sender shortly after the first look", before: []time.Duration{half}, nudged: []string{"3m30s", "6m30s"}, drained: 9*minute + half},
+		{name: "another sender ahead of a due retry", before: []time.Duration{4*minute + half}, nudged: []string{"1m30s", "7m30s"}, drained: 10*minute + half},
+		{name: "another sender sends all three", before: []time.Duration{0, 3 * minute, 6 * minute}, drained: 9 * minute},
+		{name: "another sender after the run is spent", before: []time.Duration{10*minute + half}, nudged: alone, drained: 13*minute + half},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newClaimRun(t, idleClaimPoolSession(), base)
+			nudged := backstopRun(r.sp.Fake, base, 15*minute,
+				otherSenderTellsAt(t, r.store, r.seat, tc.before...), otherSenderTellsAt(t, r.store, r.seat, tc.after...), r.tick)
+			r.want(t, nudged, tc.nudged, tc.drained)
+		})
+	}
+}
+
+// A notice the seat has claimed something since, one an earlier incarnation
+// got, one older than the backoff at the first look and a reservation spend no
+// attempt. A claimed-since notice still holds the drain for its backoff.
+func TestWorkNoticeThatDoesNotCountLeavesTheClaimBackstopItsThreeNudges(t *testing.T) {
+	const half, minute = 30 * time.Second, time.Minute
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	toldAt := func(at time.Time) map[string]string {
+		return map[string]string{"last_work_nudge_delivered_at": at.Format(time.RFC3339)}
+	}
+	toldThenClaimed := func(t *testing.T, r *claimRun) func(time.Time) {
+		return func(at time.Time) {
+			otherSenderTells(t, r.store, r.seat)(at)
+			if _, err := sessionpkg.NewStore(beads.SessionStore{Store: r.store}).SetCurrentClaim(r.seat, "ga-other"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	alone := []string{"1m30s", "4m30s", "7m30s"}
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		before   func(t *testing.T, r *claimRun) map[time.Duration]func(time.Time)
+		nudged   []string
+		drained  time.Duration
+	}{
+		{
+			name: "claimed since, before the first look",
+			before: func(t *testing.T, r *claimRun) map[time.Duration]func(time.Time) {
+				return map[time.Duration]func(time.Time){0: toldThenClaimed(t, r)}
+			},
+			nudged: []string{"3m0s", "6m0s", "9m0s"}, drained: 12 * minute,
+		},
+		{
+			name: "claimed since, after the first look",
+			before: func(t *testing.T, r *claimRun) map[time.Duration]func(time.Time) {
+				return map[time.Duration]func(time.Time){half: toldThenClaimed(t, r)}
+			},
+			nudged: []string{"3m30s", "6m30s", "9m30s"}, drained: 12*minute + half,
+		},
+		{
+			name:     "told an earlier incarnation",
+			metadata: map[string]string{"instance_token": "tok-2", "last_woke_at": base.Format(time.RFC3339), "last_work_nudge_delivered_at": base.Add(-minute).Format(time.RFC3339)},
+			nudged:   []string{"2m0s", "5m0s", "8m0s"}, drained: 11 * minute,
+		},
+		{name: "told longer ago than the backoff", metadata: toldAt(base.Add(-4 * minute)), nudged: alone, drained: 10*minute + half},
+		{
+			name: "only reserved",
+			before: func(t *testing.T, r *claimRun) map[time.Duration]func(time.Time) {
+				return map[time.Duration]func(time.Time){0: func(at time.Time) {
+					if err := r.store.SetMetadata(r.seat, "work_nudge_reserved_at", at.Format(time.RFC3339)); err != nil {
+						t.Fatal(err)
+					}
+				}}
+			},
+			nudged: alone, drained: 10*minute + half,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seat := idleClaimPoolSession()
+			maps.Copy(seat.Metadata, tc.metadata)
+			r := newClaimRun(t, seat, base)
+			var before map[time.Duration]func(time.Time)
+			if tc.before != nil {
+				before = tc.before(t, r)
+			}
+			r.want(t, backstopRun(r.sp.Fake, base, 15*minute, before, nil, r.tick), tc.nudged, tc.drained)
+		})
+	}
+}
+
+// A refunded attempt stays refunded, and the other sender's notice keeps its
+// place in the run.
+func TestClaimBackstopRefundKeepsTheOtherSendersNotice(t *testing.T) {
+	const half, minute = 30 * time.Second, time.Minute
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r := newClaimRun(t, idleClaimPoolSession(), base)
+	before := otherSenderTellsAt(t, r.store, r.seat, 0)
+	before[3*minute] = func(time.Time) { r.sp.busy = true }
+	after := map[time.Duration]func(time.Time){3 * minute: func(time.Time) { r.sp.busy = false }}
+
+	nudged := backstopRun(r.sp.Fake, base, 15*minute, before, after, r.tick)
+
+	r.want(t, nudged, []string{"3m30s", "6m30s"}, 9*minute+half)
+	if r.sp.deferred != 1 {
+		t.Fatalf("deferred = %d, want the attempt at 3m refused once", r.sp.deferred)
+	}
+}
+
+// A new trigger starts its own run, one attempt in when the seat was told
+// within the backoff.
+func TestClaimBackstopNewTriggerStartsItsOwnRunAfterACountedNotice(t *testing.T) {
+	const minute = time.Minute
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r := newClaimRun(t, idleClaimPoolSession(), base)
+	before := otherSenderTellsAt(t, r.store, r.seat, 0)
+	before[7*minute] = func(time.Time) {
+		if err := r.store.SetMetadata(r.seat, testTriggerBeadIDKey, "work-b"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r.want(t, backstopRun(r.sp.Fake, base, 16*minute, before, nil, r.tick), []string{"3m0s", "6m0s", "9m0s", "12m0s"}, 15*minute)
 }

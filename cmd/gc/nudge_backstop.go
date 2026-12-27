@@ -252,6 +252,43 @@ type backstopSendLimit interface {
 	reserveSend(s beads.Bead, attempts int, last time.Time) (release func(), held workNoticeHold)
 }
 
+// backstopRunSharer is a backstopPredicate whose run shares its attempts with
+// the other work notice senders (countWorkNotice).
+type backstopRunSharer interface {
+	sharesRun() bool
+}
+
+// countWorkNotice counts a work notice another sender delivered to s as an
+// attempt of pred's run for target, which stands at attempts as of last, and
+// answers where the run then stands. At the first look at target it counts one
+// delivered within the backoff before; later, one delivered after the run's
+// last attempt, or since its first look. A notice the seat has claimed
+// something since spends no attempt, though the run waits a backoff from it.
+// One delivered to an earlier incarnation, before last_woke_at, counts for
+// nothing, and a reservation is no delivery.
+func countWorkNotice(pred backstopPredicate, store beads.Store, s *beads.Bead, target backstopTarget, first bool, attempts int, last, now time.Time, stdout io.Writer) (int, time.Time) {
+	if sharer, ok := pred.(backstopRunSharer); !ok || !sharer.sharesRun() {
+		return attempts, last
+	}
+	told := parseRFC3339OrZero(s.Metadata[session.MetadataLastWorkNudgeDeliveredAt])
+	if told.IsZero() || told.Before(parseRFC3339OrZero(s.Metadata["last_woke_at"])) ||
+		first && !session.WorkNoticeUnanswered(s.Metadata, now, idleClaimNudgeBackoff) {
+		return attempts, last
+	}
+	count := attempts
+	// Asked as of its delivery, only a claim made since answers a notice.
+	if session.WorkNoticeUnanswered(s.Metadata, told, idleClaimNudgeBackoff) {
+		count = min(attempts+1, idleClaimNudgeMaxAttempts)
+	}
+	// Times are to the second: before any attempt, a notice in the second of
+	// the first look came after it.
+	moved := first || told.After(last) || attempts == 0 && told.Equal(last) && count > attempts
+	if !moved || !pred.reserve(store, s, target, count, told, stdout) {
+		return attempts, last
+	}
+	return count, told
+}
+
 // runNudgeBackstop drives pred over sessionBeads: for each session it governs
 // that is running and has outstanding work, it paces re-delivery of pred's
 // nudge content through the shared grace → nudge → backoff → give-up engine,
@@ -325,9 +362,11 @@ func runNudgeBackstop(
 			clearBackstopHold(pred, store, s, stdout)
 			withdrawBackstopNotices(store, s, label, "the reminder's target changed", stdout)
 			pred.observe(store, s, target, now, stdout)
+			countWorkNotice(pred, store, s, target, true, 0, now, now, stdout)
 			continue
 		}
 
+		attempts, last = countWorkNotice(pred, store, s, target, false, attempts, last, now, stdout)
 		action := decideBackstopAction(attempts, last, now)
 		if action != backstopActionWait && backstopContentHeld(*s) {
 			observeBackstopHold(pred, store, s, backstopHoldContentHeld, stdout)

@@ -701,6 +701,23 @@ func WorkNoticeAnswering(metadata map[string]string, now time.Time, within time.
 	return stampedWithin(metadata[MetadataWorkNudgeReservedAt], now, within)
 }
 
+// WorkNoticeSince reports whether a work notice reached the session at or after
+// since, to the second, and the session has claimed nothing since that notice.
+// It answers the recorded delivery time and the claim held then ("" for none),
+// and ok false otherwise. A reservation is not a delivery and does not count.
+func WorkNoticeSince(metadata map[string]string, since time.Time) (deliveredAt, claim string, ok bool) {
+	deliveredAt = strings.TrimSpace(metadata[MetadataLastWorkNudgeDeliveredAt])
+	at, err := time.Parse(time.RFC3339, deliveredAt)
+	if err != nil || at.Unix() < since.Unix() {
+		return "", "", false
+	}
+	claim = strings.TrimSpace(metadata[MetadataLastWorkNudgeClaim])
+	if strings.TrimSpace(metadata[beadmeta.CurrentClaimBeadIDMetadataKey]) != claim {
+		return "", "", false
+	}
+	return deliveredAt, claim, true
+}
+
 // stampedWithin reports whether raw is an RFC3339 time less than within before
 // now.
 func stampedWithin(raw string, now time.Time, within time.Duration) bool {

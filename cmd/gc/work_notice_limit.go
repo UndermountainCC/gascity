@@ -44,7 +44,7 @@ const (
 	// workNoticeHeldLock: another sender holds the lock.
 	workNoticeHeldLock workNoticeHold = "lock"
 	// workNoticeHeldTold: the seat was told of this work and has claimed
-	// nothing since (--unless-claim).
+	// nothing since (--unless-claim, --told-since).
 	workNoticeHeldTold workNoticeHold = "told"
 )
 
@@ -100,6 +100,12 @@ type workNoticeRequest struct {
 	// told within the backoff still takes it: its delivery withdraws it if it
 	// is stale by then.
 	queuesOnly bool
+	// toldSince, an epoch second, holds the notice from a pool seat a work
+	// notice reached at or after it that has claimed nothing since (0: off).
+	toldSince int64
+	// heard, when not nil, receives the delivery time and claim of the notice
+	// toldSince held the request for.
+	heard *sessionNudgeHeldNotice
 }
 
 // reserve reserves the seat for req, or says why the notice is held. The
@@ -136,6 +142,15 @@ func (l *workNoticeLimit) reserve(sessFront *sessionpkg.Store, req workNoticeReq
 	if seat == nil {
 		return release, ""
 	}
+	if req.toldSince > 0 && l.claimsThroughHook(seat.Info) {
+		at, claim, ok := sessionpkg.WorkNoticeSince(seat.Response.Metadata, time.Unix(req.toldSince, 0))
+		if ok {
+			if req.heard != nil {
+				req.heard.DeliveredAt, req.heard.Claim = at, claim
+			}
+			return release, workNoticeHeldTold
+		}
+	}
 	if sessionpkg.WorkNoticeRecent(seat.Response.Metadata, now, idleClaimNudgeBackoff) {
 		if req.queuesOnly {
 			return release, ""
@@ -150,6 +165,24 @@ func (l *workNoticeLimit) reserve(sessFront *sessionpkg.Store, req workNoticeReq
 		return release, ""
 	}
 	return l.releaser(sessFront, req.sessionID), ""
+}
+
+// claimsThroughHook reports whether seat takes its work with `gc hook
+// --claim`, which stamps its claim: a pool seat, the only one of a pool of one
+// included. A named session, or one a person opened, may work without ever
+// stamping one, so an unchanged claim says nothing about it.
+func (l *workNoticeLimit) claimsThroughHook(seat sessionpkg.Info) bool {
+	if isNamedSessionInfo(seat) || isManualSessionInfo(seat) {
+		return false
+	}
+	if isPoolManagedSessionInfo(seat) {
+		return true
+	}
+	if l.cfg == nil {
+		return false
+	}
+	agent := findAgentByTemplate(l.cfg, normalizedSessionTemplateInfo(seat, l.cfg))
+	return agent != nil && agent.UsesCanonicalSingletonPoolIdentity()
 }
 
 // releaser drops the reservation of sessionID.
@@ -260,17 +293,21 @@ func (l *workNoticeLimit) logf(format string, args ...any) {
 }
 
 // reserveSessionWorkNotice asks the limit for target's seat before `gc
-// session nudge --work` types or queues its message.
-func reserveSessionWorkNotice(target nudgeTarget, sessFront *sessionpkg.Store, mode nudgeDeliveryMode, stderr io.Writer) (release func(), held workNoticeHold) {
+// session nudge --work` types or queues its message. notice.Held says why it
+// may not ("" when it may).
+func reserveSessionWorkNotice(target nudgeTarget, sessFront *sessionpkg.Store, mode nudgeDeliveryMode, stderr io.Writer) (release func(), notice sessionNudgeHeldNotice) {
 	req := workNoticeRequest{
 		sessionID:  target.sessionID,
 		queuesOnly: nudgeOnlyQueues(target, mode),
+		toldSince:  target.toldSince,
+		heard:      &notice,
 	}
 	if target.poolMaxTold > 0 {
 		req.poolMax = atMostTold(target.poolMaxTold)
 	}
 	limit := newWorkNoticeLimit(target.cityPath, target.cfg, workNoticeCommandLockWait, stderr)
-	return limit.reserve(sessFront, req, time.Now())
+	release, notice.Held = limit.reserve(sessFront, req, time.Now())
+	return release, notice
 }
 
 // readWorkClaim reads the bead target's seat has claimed into
@@ -355,12 +392,17 @@ type sessionNudgeHeldJSON struct {
 type sessionNudgeHeldNotice struct {
 	// Held is "seat", "pool", "lock" or "told" (workNoticeHold).
 	Held workNoticeHold `json:"held"`
+	// DeliveredAt and Claim describe the notice a --told-since hold found:
+	// when it reached the session, and the bead the session had claimed then,
+	// omitted for none.
+	DeliveredAt string `json:"delivered_at,omitempty"`
+	Claim       string `json:"claim,omitempty"`
 }
 
 // writeHeldSessionNudge reports a held work notice. It exits non-zero, so that
 // a sender that only reads the exit status keeps its notice to send again.
-func writeHeldSessionNudge(target nudgeTarget, held workNoticeHold, jsonOutput bool, stdout, stderr io.Writer) int {
-	message := fmt.Sprintf("work notice to %s held: %s", target.agentKey(), held.reason())
+func writeHeldSessionNudge(target nudgeTarget, notice sessionNudgeHeldNotice, jsonOutput bool, stdout, stderr io.Writer) int {
+	message := fmt.Sprintf("work notice to %s held: %s", target.agentKey(), notice.Held.reason())
 	fmt.Fprintf(stderr, "gc session nudge: %s\n", message) //nolint:errcheck // best-effort stderr
 	if !jsonOutput {
 		return 1
@@ -370,7 +412,7 @@ func writeHeldSessionNudge(target nudgeTarget, held workNoticeHold, jsonOutput b
 			SchemaVersion: "1",
 			Error:         jsonSchemaErrorDetail{Code: sessionNudgeHeldErrorCode, Message: message, ExitCode: 1},
 		},
-		WorkNotice: sessionNudgeHeldNotice{Held: held},
+		WorkNotice: notice,
 	}); err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: writing JSON result: %v\n", err) //nolint:errcheck // best-effort stderr
 	}
