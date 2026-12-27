@@ -6,7 +6,11 @@
 # gc held the notice, or when a pool has more members to tell (work_nudge.sh).
 # The event orders retest it only when they next run, which may be never.
 #
-# With no pair due (work_nudge.sh) it exits after reading the two files: no gc
+# An event order's run that died, or could not read its events, before its
+# pairs were saved left an unfinished file (work_nudge.sh): this run starts that
+# order's script, which takes the file over.
+#
+# With no pair due and no run to finish it exits after reading the files: no gc
 # call and no write. An order holding the lock is already sending, so this run
 # skips.
 #
@@ -32,13 +36,20 @@ for file in "$ROUTE_PENDING" "$CASCADE_PENDING"; do
             ;;
     esac
 done
-[ -n "$due" ] || exit 0
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SCRIPT_DIR/work_nudge.sh"
+
+unfinished=""
+for order in cascade-nudge-on-blocker-close nudge-on-route; do
+    for file in "$PACK_STATE_DIR/$order-unfinished."*; do
+        ! owner_gone "$file" || { unfinished+=" $order"; break; }
+    done
+done
+[ -n "$due$unfinished" ] || exit 0
+
 . "$SCRIPT_DIR/_bd_trace.sh" "retry-work-nudges"
 . "$SCRIPT_DIR/order_outcome.sh"
 . "$SCRIPT_DIR/state_lib.sh"
-. "$SCRIPT_DIR/work_nudge.sh"
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "retry-work-nudges: jq not found" >&2
@@ -71,6 +82,15 @@ retry "$PACK_STATE_DIR/nudge-on-route-state.json" "$ROUTE_PENDING" \
     "${GC_NUDGE_ON_ROUTE_PENDING_RETENTION:-24h}"
 retry "$PACK_STATE_DIR/cascade-nudge-on-blocker-close-state.json" "$CASCADE_PENDING" \
     "${GC_CASCADE_NUDGE_PENDING_RETENTION:-24h}"
+
+# The unfinished runs come last, so a slow one does not hold up the lists above.
+# Each takes the lock itself, without waiting.
+work_unlock
+for order in $unfinished; do
+    GC_WORK_NUDGE_RECOVER=1 GC_WORK_NUDGE_LOCK_WAIT=0 GC_ORDER_OUTCOME_FILE="" \
+        bash "$SCRIPT_DIR/$order.sh" ||
+        order_outcome_scope_skipped "$order" "finishing its unfinished run failed; the file stays"
+done
 
 order_outcome_write
 echo "retry-work-nudges: nudged $NUDGED"

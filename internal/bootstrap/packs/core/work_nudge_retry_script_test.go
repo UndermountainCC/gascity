@@ -17,6 +17,8 @@ const (
 	retryWorkNudgesScriptPath = "assets/scripts/retry-work-nudges.sh"
 	poolPair                  = "ga-dep|gascity/pool"
 	workNudgeLock             = "work-nudge.lock"
+	cascadeUnfinished         = "cascade-nudge-on-blocker-close-unfinished."
+	routeUnfinished           = "nudge-on-route-unfinished."
 )
 
 // retry runs retry-work-nudges as it would once every waiting pair is due.
@@ -303,6 +305,10 @@ func TestRetryWorkNudgesDoesNothingWithNothingWaiting(t *testing.T) {
 		"no lists":    {},
 		"empty lists": {routePendingFile: "{}", cascadePendingFile: "{}"},
 		"nothing due": {routePendingFile: later},
+		"a run at work": {
+			cascadeUnfinished + "1": fmt.Sprintf("%d %d\nga-blk\n", os.Getpid(), time.Now().Unix()),
+			routeUnfinished + "1":   fmt.Sprintf("%d %d\n", os.Getpid(), time.Now().Unix()),
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newOrderFake(t)
@@ -387,12 +393,247 @@ func TestWorkNudgesHoldOneLockOverTheWaitingLists(t *testing.T) {
 			}
 		})
 		t.Run(name+", event order", func(t *testing.T) {
-			f, _ := lockedFake(t)
+			f, lock := lockedFake(t)
 			out := f.run(nudgeOnRouteScriptPath, "GC_WORK_NUDGE_LOCK_WAIT=1")
-			f.wantDelivered("worker-1")
-			if waited := strings.Contains(out, "going on without it"); waited != tc.held {
-				t.Fatalf("went on without the lock = %v, want %v:\n%s", waited, tc.held, out)
+			if gaveUp := strings.Contains(out, "leaving this run unfinished"); gaveUp != tc.held {
+				t.Fatalf("gave up the lock = %v, want %v:\n%s", gaveUp, tc.held, out)
 			}
+			if tc.held {
+				f.wantDelivered()
+				removeAll(t, lock)
+				f.run(retryWorkNudgesScriptPath)
+			}
+			f.wantDelivered("worker-1")
 		})
 	}
+}
+
+func removeAll(t *testing.T, path string) {
+	t.Helper()
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatalf("remove %s: %v", path, err)
+	}
+}
+
+// holdLock takes the work nudge lock for the test process, which is alive.
+func (f *orderFake) holdLock() (release func()) {
+	f.t.Helper()
+	lock := filepath.Join(f.stateDir, workNudgeLock)
+	if err := os.Mkdir(lock, 0o755); err != nil {
+		f.t.Fatalf("mkdir lock: %v", err)
+	}
+	f.seed(filepath.Join(workNudgeLock, "owner"), fmt.Sprintf("%d %d 1\n", os.Getpid(), time.Now().Unix()))
+	return func() { removeAll(f.t, lock) }
+}
+
+// unfinished is the names of the unfinished files in the state directory.
+func (f *orderFake) unfinished() []string {
+	f.t.Helper()
+	names, err := filepath.Glob(filepath.Join(f.stateDir, "*-unfinished.*"))
+	if err != nil {
+		f.t.Fatalf("glob: %v", err)
+	}
+	return names
+}
+
+// closeWith makes blocker a closed bead whose dependent is assigned to member.
+func (f *orderFake) closeWith(blocker, dependent, member string) {
+	f.t.Helper()
+	f.answer("up-"+blocker, `[{"id":"`+dependent+`","status":"open","assignee":"`+member+`","metadata":{}}]`)
+}
+
+// wantFinishedOnce runs retry-work-nudges twice, with no further event: the
+// members are told by the first and not again by the second, and no unfinished
+// file stays.
+func (f *orderFake) wantFinishedOnce(members ...string) {
+	f.t.Helper()
+	for range 2 {
+		f.run(retryWorkNudgesScriptPath)
+		f.wantDelivered(slices.Clone(members)...)
+	}
+	if left := f.unfinished(); len(left) != 0 {
+		f.t.Fatalf("unfinished files stay: %v", left)
+	}
+}
+
+// An event order's run that is killed while it waits for the lock is finished
+// by retry-work-nudges alone.
+func TestRetryWorkNudgesFinishesARunKilledWaitingForTheLock(t *testing.T) {
+	for _, signal := range []string{"KILL", "TERM"} {
+		for name, script := range map[string]string{"cascade": cascadeNudgeScriptPath, "route": nudgeOnRouteScriptPath} {
+			t.Run(name+" "+signal, func(t *testing.T) {
+				f := newOrderFake(t)
+				f.answer("ready", readyList("ga-dep"))
+				if script == cascadeNudgeScriptPath {
+					f.answer("events", closeEvents("ga-blk"))
+					f.closeWith("ga-blk", "ga-dep", "worker-1")
+				} else {
+					f.answer("events", routeEvent(7, "ga-dep", "worker-1"))
+				}
+				release := f.holdLock()
+				// The run's one sleep is its wait for the lock.
+				sleep := filepath.Join(f.binDir, "sleep")
+				if err := os.WriteFile(sleep, []byte("#!/bin/sh\nkill -"+signal+" \"$PPID\"\n"), 0o755); err != nil {
+					t.Fatalf("write sleep: %v", err)
+				}
+				if out, err := f.tryRun(script); err == nil {
+					t.Fatalf("the run was not killed:\n%s", out)
+				}
+				removeAll(t, sleep)
+				release()
+				// The close has left the lookback; a routing is read again from
+				// the seq mark, which has not moved.
+				if script == cascadeNudgeScriptPath {
+					f.answer("events", "")
+				}
+				f.wantFinishedOnce("worker-1")
+			})
+		}
+	}
+}
+
+func TestRetryWorkNudgesFinishesARunKilledBetweenTwoPairs(t *testing.T) {
+	f := newOrderFake(t)
+	f.answer("events", closeEvents("ga-blk1", "ga-blk2"))
+	f.answer("ready", readyList("ga-dep1", "ga-dep2"))
+	f.closeWith("ga-blk1", "ga-dep1", "worker-1")
+	f.closeWith("ga-blk2", "ga-dep2", "worker-2")
+	f.answer("kill-at-ga-blk2", "")
+	if out, err := f.tryRun(cascadeNudgeScriptPath); err == nil {
+		t.Fatalf("the run was not killed:\n%s", out)
+	}
+	if _, ok := f.state(cascadePendingFile)["ga-blk1|ga-dep1"]; !ok {
+		t.Fatalf("the first pair was not saved: %v", f.state(cascadePendingFile))
+	}
+	f.answer("events", "")
+
+	// A run that retry starts and that is killed leaves the file as well.
+	f.run(retryWorkNudgesScriptPath)
+	f.wantDelivered("worker-1")
+	if len(f.unfinished()) == 0 {
+		t.Fatal("no unfinished file after the second kill")
+	}
+
+	removeAll(t, filepath.Join(f.dir, "kill-at-ga-blk2"))
+	f.wantFinishedOnce("worker-1", "worker-2")
+}
+
+func TestRetryWorkNudgesReadsAgainAfterAFailedEventsRead(t *testing.T) {
+	f := newOrderFake(t)
+	f.answer("events", closeEvents("ga-blk"))
+	f.answer("ready", readyList("ga-dep"))
+	f.closeWith("ga-blk", "ga-dep", "worker-1")
+	f.answer("events.fail", "")
+	f.run(cascadeNudgeScriptPath)
+	removeAll(t, filepath.Join(f.dir, "events.fail"))
+	f.wantFinishedOnce("worker-1")
+}
+
+// A run that cannot get the lock writes no list, and the run that holds it
+// loses no pair.
+func TestWorkNudgeEventOrdersWriteNothingWithoutTheLock(t *testing.T) {
+	t.Run("gives up", func(t *testing.T) {
+		for name, script := range map[string]string{"cascade": cascadeNudgeScriptPath, "route": nudgeOnRouteScriptPath} {
+			t.Run(name, func(t *testing.T) {
+				f := newOrderFake(t)
+				f.answer("events", closeEvents("ga-blk")+routeEvent(7, "ga-new", "worker-2"))
+				f.answer("ready", readyList("ga-dep", "ga-new"))
+				f.closeWith("ga-blk", "ga-dep", "worker-1")
+				f.holdLock()
+				f.run(script, "GC_WORK_NUDGE_LOCK_WAIT=0")
+				f.wantDelivered()
+				entries, err := os.ReadDir(f.stateDir)
+				if err != nil {
+					t.Fatalf("read state dir: %v", err)
+				}
+				// No list, no record and no seq mark.
+				if len(entries) != 2 || len(f.unfinished()) != 1 {
+					t.Fatalf("state dir holds %v, want the lock and one unfinished file", entries)
+				}
+			})
+		}
+	})
+	// Both event orders run while retry holds the lock and is sending: the
+	// fake gc starts each from inside a send.
+	t.Run("two event runs during a retry", func(t *testing.T) {
+		f := newOrderFake(t)
+		f.seed(routePendingFile, `{"ga-a|worker-8":`+strings.Replace(pendingEntry("ga-a", time.Minute), "worker-1", "worker-8", 1)+`}`)
+		f.seed(cascadePendingFile, `{"ga-blk0|ga-c":`+strings.Replace(pendingEntry("ga-c", time.Minute), "worker-1", "worker-9", 1)+`}`)
+		f.answer("events", closeEvents("ga-blk")+routeEvent(7, "ga-new", "worker-2"))
+		f.answer("ready", readyList("ga-a", "ga-c", "ga-dep", "ga-new"))
+		f.closeWith("ga-blk", "ga-dep", "worker-1")
+		f.answer("during-worker-8", "GC_WORK_NUDGE_LOCK_WAIT=0 bash "+nudgeOnRouteScriptPath+"\n")
+		f.answer("during-worker-9", "GC_WORK_NUDGE_LOCK_WAIT=0 bash "+cascadeNudgeScriptPath+"\n")
+		// The new pairs are not sent at once, so they would have to wait on a
+		// list the retry run is rewriting.
+		f.answer("hold-worker-1", "busy")
+		f.answer("hold-worker-2", "busy")
+		f.run(retryWorkNudgesScriptPath)
+		f.wantDelivered("worker-8", "worker-9")
+		removeAll(t, filepath.Join(f.dir, "hold-worker-1"))
+		removeAll(t, filepath.Join(f.dir, "hold-worker-2"))
+		f.wantFinishedOnce("worker-1", "worker-2", "worker-8", "worker-9")
+	})
+}
+
+func TestRetryWorkNudgesUnfinishedFiles(t *testing.T) {
+	seeded := func(t *testing.T, pid int, age time.Duration) *orderFake {
+		t.Helper()
+		f := newOrderFake(t)
+		f.answer("ready", readyList("ga-dep"))
+		f.closeWith("ga-blk", "ga-dep", "worker-1")
+		f.seed(cascadeUnfinished+"1", fmt.Sprintf("%d %d\nga-blk\n", pid, time.Now().Add(-age).Unix()))
+		return f
+	}
+	// The events read reaches back to the run that is gone.
+	t.Run("reads back to it", func(t *testing.T) {
+		f := seeded(t, 999999999, 30*time.Minute)
+		f.wantFinishedOnce("worker-1")
+		calls := f.calls("gc events ")
+		var seconds int
+		if len(calls) != 1 {
+			t.Fatalf("events reads = %v, want one", calls)
+		}
+		if _, err := fmt.Sscanf(calls[0][strings.Index(calls[0], "--since ")+len("--since "):], "%ds", &seconds); err != nil || seconds < 1800 || seconds > 3600 {
+			t.Fatalf("read %q, want a window of 1800s to 3600s (%v)", calls[0], err)
+		}
+	})
+	// A close older than the record of what was sent is not read again, so it is
+	// not announced twice. The closes in the file are sent.
+	t.Run("reads no further than the record", func(t *testing.T) {
+		f := seeded(t, 999999999, 2*time.Hour)
+		f.answer("ready", readyList("ga-dep", "ga-told"))
+		f.answer("events-90m", closeEvents("ga-old"))
+		f.closeWith("ga-old", "ga-told", "worker-2")
+		f.wantFinishedOnce("worker-1")
+	})
+	// A live process with the run's pid holds the file only until it is too old.
+	t.Run("pid used again", func(t *testing.T) {
+		seeded(t, os.Getpid(), time.Hour).wantFinishedOnce("worker-1")
+	})
+	t.Run("two files and a run at work", func(t *testing.T) {
+		f := seeded(t, 999999999, time.Minute)
+		f.seed(cascadeUnfinished+"2", fmt.Sprintf("999999998 %d\nga-blk\n", time.Now().Unix()))
+		atWork := cascadeUnfinished + "3"
+		f.seed(atWork, fmt.Sprintf("%d %d\nga-blk\n", os.Getpid(), time.Now().Unix()))
+		for range 2 {
+			f.run(retryWorkNudgesScriptPath)
+			f.wantDelivered("worker-1")
+		}
+		if left := f.unfinished(); len(left) != 1 || filepath.Base(left[0]) != atWork {
+			t.Fatalf("unfinished files = %v, want only %s", left, atWork)
+		}
+	})
+	// Past the order's retention the file is dropped.
+	t.Run("too old to finish", func(t *testing.T) {
+		f := seeded(t, 999999999, 25*time.Hour)
+		out := f.run(retryWorkNudgesScriptPath)
+		if !strings.Contains(out, "gave up the unfinished run") {
+			t.Fatalf("no line about the dropped file:\n%s", out)
+		}
+		f.wantDelivered()
+		if left := f.unfinished(); len(left) != 0 {
+			t.Fatalf("unfinished files stay: %v", left)
+		}
+	})
 }

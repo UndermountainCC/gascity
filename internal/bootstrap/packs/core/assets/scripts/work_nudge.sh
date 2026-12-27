@@ -68,7 +68,12 @@
 # that reads events retests every pair, and only brings a next check forward.
 #
 # The orders that send from the waiting lists hold one lock while they do
-# (work_lock), so two of them cannot send one pair.
+# (work_lock), so two of them cannot send one pair, and none writes a list
+# without it.
+#
+# A run that reads events keeps an unfinished file until its pairs are saved
+# (unfinished_begin). The order's next run takes over the file of a run that is
+# gone, and retry-work-nudges starts that run when no event does.
 
 WORK_NUDGE_HOLD_LABELS="${GC_WORK_NUDGE_HOLD_LABELS:-hold:mayor,hold:external,awaiting-owner}"
 WORK_NUDGE_IDLE_AFTER="${GC_WORK_NUDGE_IDLE_AFTER:-90s}"
@@ -172,21 +177,74 @@ work_unlock() {
     WORK_NUDGE_LOCK=""
 }
 
+# owner_gone FILE succeeds when the run named by FILE's first line, "<pid>
+# <start>", is gone or older than WORK_NUDGE_LOCK_STALE. It fails with 2 when
+# FILE names no run.
+owner_gone() {
+    local pid="" since=""
+    read -r pid since _ 2>/dev/null <"$1" || return 2
+    case "$pid$since" in ''|*[!0-9]*) return 2 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 0
+    [ $(( $(date +%s) - since )) -gt "$WORK_NUDGE_LOCK_STALE" ]
+}
+
 # work_lock_stale DIR succeeds when the lock DIR is abandoned.
 work_lock_stale() {
-    local pid="" since=""
-    if read -r pid since _ 2>/dev/null <"$1/owner"; then
-        case "$pid$since" in
-            ''|*[!0-9]*) ;;
-            *)
-                kill -0 "$pid" 2>/dev/null || return 0
-                [ $(( $(date +%s) - since )) -gt "$WORK_NUDGE_LOCK_STALE" ]
-                return
-                ;;
-        esac
-    fi
+    local rc=0
+    owner_gone "$1/owner" || rc=$?
+    [ "$rc" -eq 2 ] || return "$rc"
     # No owner written: only the directory's own age says.
     [ -n "$(find "$1" -maxdepth 0 -mmin +$(( WORK_NUDGE_LOCK_STALE / 60 )) 2>/dev/null)" ]
+}
+
+# unfinished_begin PREFIX SECONDS takes over the files PREFIX.* of runs that are
+# gone and writes this run's own: "<pid> <start>", then the closed bead ids this
+# run has read. A file older than SECONDS is dropped. A run that
+# retry-work-nudges started (GC_WORK_NUDGE_RECOVER) writes none: it has no event
+# of its own.
+unfinished_begin() {
+    local file content since
+    MARK="" LEFT="" LEFT_IDS="" MARK_SINCE="$(date +%s)"
+    FIRST="$MARK_SINCE"
+    for file in "$1".*; do
+        owner_gone "$file" && content="$(cat "$file" 2>/dev/null)" || continue
+        read -r _ since <<<"$content"
+        if [ $(( MARK_SINCE - since )) -gt "$2" ]; then
+            echo "work_nudge: gave up the unfinished run in $file" >&2
+            rm -f "$file"
+            continue
+        fi
+        [ "$since" -ge "$FIRST" ] || FIRST="$since"
+        LEFT+="$file"$'\n'
+        LEFT_IDS+="$(sed 1d <<<"$content")"$'\n'
+    done
+    [ -z "${GC_WORK_NUDGE_RECOVER:-}" ] || return 0
+    MARK="$1.$$.$RANDOM"
+    unfinished_write
+}
+
+# unfinished_write [IDS] writes this run's file.
+unfinished_write() {
+    [ -z "$MARK" ] ||
+        save_json "$MARK" "$(printf '%s %s\n%s' "$$" "$MARK_SINCE" "${1:-}")"
+}
+
+# read_window DURATION [MAX] prints the event window to read: DURATION, or one
+# that reaches as far back before the oldest run taken over, up to MAX seconds.
+read_window() {
+    local seconds
+    [ "$FIRST" -lt "$MARK_SINCE" ] || { echo "$1"; return 0; }
+    seconds=$(( MARK_SINCE - FIRST + $(duration_to_seconds "$1") ))
+    [ -z "${2:-}" ] || [ "$seconds" -le "$2" ] || seconds="$2"
+    echo "${seconds}s"
+}
+
+# unfinished_done removes this run's file and those it took over.
+unfinished_done() {
+    local file
+    while IFS= read -r file; do
+        [ -z "$file" ] || rm -f "$file"
+    done <<<"$LEFT$MARK"
 }
 
 # work_lock_break DIR removes the abandoned lock DIR, and fails when it is not

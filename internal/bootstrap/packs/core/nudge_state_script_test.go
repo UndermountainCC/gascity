@@ -76,6 +76,10 @@ send() {
 }
 nudge() {
     member="$3"
+    if [ -f "$D/during-$member" ]; then
+        mv "$D/during-$member" "$D/ran-$member"
+        bash "$D/ran-$member" >>"$D/during.log" 2>&1
+    fi
     if [ -e "$D/old-gc" ]; then
         case "$*" in *--pool-max-told*|*--unless-claim*|*--told-since*) echo 'unknown flag' >&2; exit 1 ;; esac
     fi
@@ -106,7 +110,15 @@ nudge() {
     fi
 }
 case "$1" in
-events) answer events '' ;;
+events)
+    [ ! -e "$D/events.fail" ] || exit 1
+    answer events ''
+    # events-90m holds closes 90 minutes old, which only a --since that reaches
+    # them reads.
+    for since; do :; done
+    case "$since" in
+    *s) [ ! -f "$D/events-90m" ] || [ "${since%s}" -lt 5400 ] || cat "$D/events-90m" ;;
+    esac ;;
 rig) answer rigs '{"rigs":[]}' ;;
 ready)
     [ ! -e "$D/ready.fail" ] || exit 1
@@ -124,7 +136,13 @@ nudge) answer notice-status '{}' ;;
 mail) send ;;
 bd)
     case "$2" in
-    dep) case "$*" in *direction=down*) answer down '[]' ;; *) answer up '[]' ;; esac ;;
+    dep)
+        case "$*" in
+        *direction=down*) answer down '[]' ;;
+        *)
+            [ ! -e "$D/kill-at-$4" ] || kill -9 "$(cut -d' ' -f1 "$GC_PACK_STATE_DIR/work-nudge.lock/owner")"
+            if [ -f "$D/up-$4" ]; then cat "$D/up-$4"; else answer up '[]'; fi ;;
+        esac ;;
     show) [ -f "$D/show-$3" ] || exit 1; cat "$D/show-$3" ;;
     gate) answer gates '[]' ;;
     esac ;;

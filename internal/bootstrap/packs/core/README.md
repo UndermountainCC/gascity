@@ -226,14 +226,28 @@ the run's outcome.
 
 **`retry-work-nudges` looks only at what is due.** Each pair keeps the time of
 its next check: when the cooldown it waits on ends, else 5 minutes away (1
-minute when `gc` held it for no visible reason). With no pair due the order
-exits after reading the two pending files, with no `gc` call and no write.
+minute when `gc` held it for no visible reason). With no pair due and no
+unfinished run (below) the order exits after reading its files, with no `gc`
+call and no write.
 Orders that read events retest every pair, and only bring a next check forward.
 A hold that is put and lifted
 between two looks is not seen, and a claim made without `gc hook --claim`
 leaves no record, so that session is not told of the same bead again. The three
 orders take one lock over the waiting lists (`work-nudge.lock`, a directory in
 the pack state dir).
+
+**An event run that does not finish is run again.** No run writes a waiting
+list without the lock. An event order keeps an unfinished file in the pack state
+dir (`nudge-on-route-unfinished.*`,
+`cascade-nudge-on-blocker-close-unfinished.*`) from before it reads events until
+its pairs are saved. The file stays when the run is killed, cannot read events,
+or cannot get the lock in 240 s. `retry-work-nudges` then runs that order, with
+no further event, once the run is gone (or its file is 360 s old), so a notice
+can wait one retry interval after the lock frees. The order's next run takes the
+file over too. The cascade file holds the ids of the closed beads the run read;
+a close it did not get to read is read again only while younger than
+`GC_CASCADE_NUDGE_RETENTION`. A file older than the order's pending retention is
+dropped, with a log line.
 
 **A queued notice proves only itself.** When a nudge has to be queued, the
 order keeps the notice's id and asks `gc nudge status --notice <id> --json` what
