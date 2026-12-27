@@ -199,6 +199,9 @@ while IFS= read -r blocker; do
             msg="blocker $blocker closed — routed dependent $dep_id may be ready to claim"
         fi
         pending_add "$key" "$dep_id" "$dep_kind" "$target" "$msg"
+        # Saved at once: no later run reads this close once it leaves the
+        # lookback, so a run the order timeout kills must leave the pair behind.
+        save_pending
     done <<EOF
 $ROWS
 EOF

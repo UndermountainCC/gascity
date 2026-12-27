@@ -440,6 +440,38 @@ func TestCascadeNudgeWakesRoutedPoolMember(t *testing.T) {
 	})
 }
 
+// The order timeout can kill a run while it is still reading dependents. A
+// close older than the lookback is never read again, so each pair has to be on
+// disk before the next dependent is read.
+func TestCascadeNudgeSavesAPairBeforeReadingTheNextDependent(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; cascade-nudge-on-blocker-close.sh requires it")
+	}
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	snapshot := filepath.Join(dir, "pending-at-second-dependent")
+	fake := cascadeFake{
+		eventsPath: writeCascadeCloseEvent(t, "ga-blk"),
+		depJSON: `[{"id":"ga-dep","status":"open","assignee":"","metadata":{"gc.routed_to":"worker-pool"}},` +
+			`{"id":"ga-dep2","status":"open","assignee":"","metadata":{"gc.routed_to":"worker-pool"}}]`,
+		failDir: dir,
+	}.body()
+	binDir, _ := fakeGCBin(t, `case "$*" in
+*"dep list ga-dep2"*direction=down*) cp '`+filepath.Join(stateDir, "cascade-nudge-on-blocker-close-pending.json")+`' '`+snapshot+`' 2>/dev/null ;;
+esac
+`+fake)
+	if out, err := runCascadeNudge(t, binDir, stateDir); err != nil {
+		t.Fatalf("cascade-nudge-on-blocker-close.sh failed: %v\n%s", err, out)
+	}
+	saved, err := os.ReadFile(snapshot)
+	if err != nil {
+		t.Fatalf("no waiting list on disk when the second dependent was read: %v", err)
+	}
+	if !strings.Contains(string(saved), `"ga-blk|ga-dep"`) {
+		t.Fatalf("waiting list at the second dependent's read = %s, want the first pair in it", saved)
+	}
+}
+
 // TestCascadeNudgeKeepsAssigneePath pins the assigned-dependent delivery the
 // order has always done: an open dependent with an assignee is nudged at
 // that assignee with the unchanged message — whether or not it also carries
