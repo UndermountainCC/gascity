@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +36,9 @@ const (
 	// was first logged as spent. It lets the run re-arm
 	// (unnamedDemandNudgeRearm) and keeps the log line to one per run.
 	unnamedDemandNudgeExhaustedKey = "unnamed_demand_nudge_exhausted"
+	// unnamedDemandNudgeDemandKey is the pool's count as of the seat's last
+	// tick, so that a risen count starts a new run of attempts.
+	unnamedDemandNudgeDemandKey = "unnamed_demand_nudge_demand"
 )
 
 const (
@@ -85,14 +90,19 @@ func unnamedDemandSeatWork(legs WorkLegs) func(beads.Bead) (bool, error) {
 // shared grace → nudge → backoff → give-up engine (nudge_backstop.go). It names
 // and binds no bead, starts and drains nothing, and changes no desired count.
 // Per pool it has no more nudges outstanding than the count, less the seats
-// already starting for it. A nudge the runtime refused spends neither an
-// attempt nor any of the count, and a delivered one is stamped in
-// last_nudge_delivered_at. Spent attempts are logged once and then re-arm one
-// at a time (unnamedDemandNudgeRearm).
+// already starting for it or still answering a work notice from any sender
+// (sessionpkg.WorkNoticeUnanswered). Two work notices to one seat are at least
+// the backoff apart, and a work notice another sender delivered counts as an
+// attempt. Seats are taken in turn: fewest attempts, then the longest without a
+// work notice, then ID. A nudge the runtime refused spends neither an attempt
+// nor any of the count, and a delivered one is stamped in
+// last_nudge_delivered_at and last_work_nudge_delivered_at. Spent attempts are
+// logged once and then re-arm one at a time (unnamedDemandNudgeRearm).
 //
-// The attempts reset when the seat claims work or the count returns to 0. A
-// scale_check that failed, was partial or did not run holds: it proves neither
-// demand nor its absence.
+// The attempts reset when the seat claims work, the count returns to 0, or the
+// count rises, since the new demand has had no nudge. A scale_check that
+// failed, was partial or did not run holds: it proves neither demand nor its
+// absence.
 func nudgeUnnamedPoolDemand(
 	sp runtime.Provider,
 	cfg *config.City,
@@ -105,24 +115,29 @@ func nudgeUnnamedPoolDemand(
 	if sp == nil || cfg == nil || beads.IsNilStore(store) {
 		return // hot reconcile path: never panic on a half-built dependency
 	}
-	sessFront := sessionpkg.NewStore(store)
-	runNudgeBackstop(sp, store, sessionBeads, nil, now, stdout, unnamedDemandNudgeLabel, unnamedDemandBackstop{
-		poolClaimBackstop: poolClaimBackstop{cfg: cfg, sp: sp, now: now, stdout: stdout, unnamed: true},
+	pred := unnamedDemandBackstop{
+		poolClaimBackstop: poolClaimBackstop{cfg: cfg, sp: sp, now: now, stdout: stdout, unnamed: true, stamp: workNudgeStamp(sessionpkg.NewStore(store), now)},
 		demand:            demand,
-		spent:             unnamedDemandSpent(sp, cfg, sessionBeads, now),
-		stamp: func(sessionID string) {
-			stampLastNudgeDeliveredAt(sessFront, sessionID, now)
-			stampLastWorkNudgeDeliveredAt(sessFront, sessionID, now)
-		},
-	})
+	}
+	pred.settle(store, sessionBeads)
+	pred.spent = unnamedDemandSpent(sp, cfg, sessionBeads, demand, now)
+	runNudgeBackstop(sp, store, pred.turnOrder(sessionBeads), nil, now, stdout, unnamedDemandNudgeLabel, pred)
+}
+
+// workNudgeStamp records, as of now, a work nudge delivered to a session.
+func workNudgeStamp(sessFront *sessionpkg.Store, now time.Time) func(sessionID string) {
+	return func(sessionID string) {
+		stampLastNudgeDeliveredAt(sessFront, sessionID, now)
+		stampLastWorkNudgeDeliveredAt(sessFront, sessionID, now)
+	}
 }
 
 // unnamedDemandSpent counts, per pool template, the seats already answering the
 // template's demand: one being started (pending create, creating or
 // start-pending), one whose start was confirmed within the claim grace and may
-// still be on its way to claim, and one this backstop nudged and is still
-// waiting on.
-func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []beads.Bead, now time.Time) map[string]int {
+// still be on its way to claim, and one that was sent a work notice, by this
+// backstop or any other sender, and still has its backoff to claim.
+func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []beads.Bead, demand unnamedDemand, now time.Time) map[string]int {
 	spent := make(map[string]int)
 	for _, s := range sessionBeads {
 		agent := findAgentByTemplate(cfg, normalizedSessionTemplate(s, cfg))
@@ -133,7 +148,10 @@ func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []be
 		switch {
 		case poolSessionConsumesNewDemandInfo(sessionInfoFromBead(s)):
 		case !started.IsZero() && now.Sub(started) < idleClaimNudgeGrace:
+		case demand.holdsAssigned(s):
+			continue // its own work answers none of the count
 		case unnamedDemandNudgeOutstanding(sp, s, now):
+		case sessionpkg.WorkNoticeUnanswered(s.Metadata, now, idleClaimNudgeBackoff) && sp.IsRunning(strings.TrimSpace(s.Metadata["session_name"])):
 		default:
 			continue
 		}
@@ -149,6 +167,7 @@ func unnamedDemandNudgeOutstanding(sp runtime.Provider, s beads.Bead, now time.T
 		now.Sub(parseRFC3339OrZero(s.Metadata[unnamedDemandNudgeAtKey])) < idleClaimNudgeBackoff &&
 		strings.TrimSpace(s.Metadata[unnamedDemandNudgeTokenKey]) == strings.TrimSpace(s.Metadata["instance_token"]) &&
 		strings.TrimSpace(s.Metadata[beadmeta.TriggerBeadIDMetadataKey]) == "" &&
+		strings.TrimSpace(s.Metadata[unnamedDemandNudgeClaimKey]) == strings.TrimSpace(s.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]) &&
 		sp.IsRunning(strings.TrimSpace(s.Metadata["session_name"]))
 }
 
@@ -160,8 +179,6 @@ type unnamedDemandBackstop struct {
 	demand unnamedDemand
 	// spent is unnamedDemandSpent's count, plus each delivery this tick allows.
 	spent map[string]int
-	// stamp records a delivered nudge in the session's delivery stamps.
-	stamp func(sessionID string)
 }
 
 // count is the demand the scale_check of s's template counted this tick: known
@@ -177,14 +194,14 @@ func (p unnamedDemandBackstop) count(s beads.Bead) (template string, count int, 
 	return template, count, known
 }
 
-// holdsAssignedWork reports whether the tick's snapshot shows open or
-// in-progress work assigned to s.
-func (p unnamedDemandBackstop) holdsAssignedWork(s beads.Bead) bool {
+// holdsAssigned reports whether the tick's snapshot shows open or in-progress
+// work assigned to s.
+func (d unnamedDemand) holdsAssigned(s beads.Bead) bool {
 	identities := make(map[string]bool)
 	for _, identity := range currentSessionAssigneeIdentities(s) {
 		identities[identity] = true
 	}
-	for _, w := range p.demand.assignedWork {
+	for _, w := range d.assignedWork {
 		status := strings.ToLower(strings.TrimSpace(w.Status))
 		if (status == "open" || status == "in_progress") && identities[strings.TrimSpace(w.Assignee)] {
 			return true
@@ -195,7 +212,7 @@ func (p unnamedDemandBackstop) holdsAssignedWork(s beads.Bead) bool {
 
 func (p unnamedDemandBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, _ string) (backstopTarget, backstopResolution) {
 	// A seat with a trigger is the claim backstop's.
-	if strings.TrimSpace(s.Metadata[beadmeta.TriggerBeadIDMetadataKey]) != "" || p.holdsAssignedWork(s) {
+	if strings.TrimSpace(s.Metadata[beadmeta.TriggerBeadIDMetadataKey]) != "" || p.demand.holdsAssigned(s) {
 		return backstopTarget{}, backstopResolutionClear
 	}
 	_, count, known := p.count(s)
@@ -228,12 +245,75 @@ func (p unnamedDemandBackstop) state(s beads.Bead, _ backstopTarget) (same bool,
 	return true, attempts, last
 }
 
+// settle brings the marker of each seat waiting on the count up to date before
+// the engine reads it: a count above the one last seen starts a new run, and a
+// work notice another sender delivered since the marker was written counts as
+// one attempt of the run.
+func (p unnamedDemandBackstop) settle(store beads.SessionStore, sessionBeads []beads.Bead) {
+	for i := range sessionBeads {
+		s := &sessionBeads[i]
+		name := strings.TrimSpace(s.Metadata["session_name"])
+		if !p.governs(*s) || name == "" || !p.sp.IsRunning(name) {
+			continue
+		}
+		if _, res := p.resolve(*s, nil, name); res != backstopResolutionOutstanding {
+			continue
+		}
+		_, count, _ := p.count(*s)
+		same, _, at := p.state(*s, backstopTarget{ID: unnamedDemandTargetID})
+		told := parseRFC3339OrZero(s.Metadata[sessionpkg.MetadataLastWorkNudgeDeliveredAt])
+		if !same {
+			// Told before this run's first look: the run starts one attempt in.
+			if !sessionpkg.WorkNoticeUnanswered(s.Metadata, p.now, idleClaimNudgeBackoff) {
+				continue
+			}
+			writeSessionMetadata(store, s, unnamedDemandMarkerPatch(unnamedDemandMarkerArgs(*s, 1, told, "")), unnamedDemandNudgeLabel, p.stdout)
+			writeSessionMetadata(store, s, unnamedDemandCountPatch(strconv.Itoa(count)), unnamedDemandNudgeLabel, p.stdout)
+			continue
+		}
+		attempts, exhausted := atoiOr0(s.Metadata[unnamedDemandNudgeCountKey]), s.Metadata[unnamedDemandNudgeExhaustedKey]
+		seen := atoiOr0(s.Metadata[unnamedDemandNudgeDemandKey])
+		changed := false
+		if seen > 0 && count > seen {
+			attempts, exhausted, changed = 0, "", true
+		}
+		if told.After(at) {
+			attempts, at, changed = min(attempts+1, idleClaimNudgeMaxAttempts), told, true
+		}
+		if changed && !writeSessionMetadata(store, s, unnamedDemandMarkerPatch(unnamedDemandMarkerArgs(*s, attempts, at, exhausted)), unnamedDemandNudgeLabel, p.stdout) {
+			continue // the count is recorded only once the run it starts is
+		}
+		if count != seen {
+			writeSessionMetadata(store, s, unnamedDemandCountPatch(strconv.Itoa(count)), unnamedDemandNudgeLabel, p.stdout)
+		}
+	}
+}
+
+// turnOrder is sessionBeads in the order their seats are offered the count's
+// nudges: fewest attempts, then the longest without a work notice, then ID. The
+// beads share their metadata with sessionBeads, so the tick sees every write.
+func (p unnamedDemandBackstop) turnOrder(sessionBeads []beads.Bead) []beads.Bead {
+	attempts := func(s beads.Bead) int {
+		_, n, _ := p.state(s, backstopTarget{ID: unnamedDemandTargetID})
+		return n
+	}
+	told := func(s beads.Bead) time.Time {
+		return parseRFC3339OrZero(s.Metadata[sessionpkg.MetadataLastWorkNudgeDeliveredAt])
+	}
+	ordered := slices.Clone(sessionBeads)
+	slices.SortStableFunc(ordered, func(a, b beads.Bead) int {
+		return cmp.Or(cmp.Compare(attempts(a), attempts(b)), told(a).Compare(told(b)), strings.Compare(a.ID, b.ID))
+	})
+	return ordered
+}
+
 // revalidate confirms, immediately before an attempt is reserved, that the count
 // still has a nudge to give, that the seat is quiet (boundedBusyHold, the claim
-// backstop's test), that no other delivery or claim nudge reached it within the
-// current grace or backoff, that no work notice waits in the queue for it, that
-// no interaction is pending on it, and that it holds no work by a live read. Only a seat that passes takes from the count, so
-// one that cannot be nudged leaves it to the next.
+// backstop's test), that no work notice reached it within the backoff, that no
+// other delivery or claim nudge reached it within the current grace or backoff,
+// that no work notice waits in the queue for it, that no interaction is pending
+// on it, and that it holds no work by a live read. Only a seat that passes takes
+// from the count, so one that cannot be nudged leaves it to the next.
 func (p unnamedDemandBackstop) revalidate(s beads.Bead, sessName string, _ backstopTarget) (backstopResolution, string) {
 	template, count, _ := p.count(s)
 	if p.spent[template] >= count {
@@ -242,6 +322,9 @@ func (p unnamedDemandBackstop) revalidate(s beads.Bead, sessName string, _ backs
 	hold, overdue := boundedBusyHold(p.sp, s, sessName, unnamedDemandNudgeHoldKey, p.now)
 	if hold != "" {
 		return backstopResolutionHold, hold
+	}
+	if workNoticeTooRecent(s, p.now) {
+		return backstopResolutionHold, ""
 	}
 	window := idleClaimNudgeBackoff
 	if atoiOr0(s.Metadata[unnamedDemandNudgeCountKey]) == 0 {
@@ -271,11 +354,6 @@ func (p unnamedDemandBackstop) revalidate(s beads.Bead, sessName string, _ backs
 	p.spent[template]++
 	logOverdueBusyHold(p.stdout, unnamedDemandNudgeLabel, s, sessName, unnamedDemandNudgeHoldKey, overdue)
 	return backstopResolutionOutstanding, ""
-}
-
-// delivered implements backstopDeliveryObserver.
-func (p unnamedDemandBackstop) delivered(s beads.Bead) {
-	p.stamp(s.ID)
 }
 
 // undelivered implements backstopDeliveryObserver: a refused nudge typed
@@ -315,6 +393,12 @@ func unnamedDemandMarkerPatch(count, at, token, claim, exhausted string) map[str
 		unnamedDemandNudgeClaimKey:     claim,
 		unnamedDemandNudgeExhaustedKey: exhausted,
 	}
+}
+
+// unnamedDemandCountPatch is the patch that records the count a seat's marker
+// last saw. It is the key's writer site in the session field registry.
+func unnamedDemandCountPatch(count string) map[string]string {
+	return map[string]string{unnamedDemandNudgeDemandKey: count}
 }
 
 // countsUnnamedDemand reports whether agent's pool demand is a count that names

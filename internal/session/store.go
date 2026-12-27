@@ -646,6 +646,31 @@ func (s *Store) SetCurrentClaim(id, beadID string) (bool, error) {
 	return true, nil
 }
 
+// RecordWorkNudge records that a notice of waiting work reached the session at
+// t, together with the claim the session held then.
+func (s *Store) RecordWorkNudge(id string, t time.Time) error {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return err
+	}
+	return s.ApplyPatch(b.ID, MetadataPatch{
+		MetadataLastWorkNudgeDeliveredAt: t.UTC().Format(time.RFC3339),
+		MetadataLastWorkNudgeClaim:       strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]),
+	})
+}
+
+// WorkNoticeUnanswered reports whether the last work notice recorded in a
+// session's metadata is less than within old at now and the session has claimed
+// nothing since it: the session is still answering that notice.
+func WorkNoticeUnanswered(metadata map[string]string, now time.Time, within time.Duration) bool {
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(metadata[MetadataLastWorkNudgeDeliveredAt]))
+	if err != nil || now.Sub(at) >= within {
+		return false
+	}
+	claim := strings.TrimSpace(metadata[beadmeta.CurrentClaimBeadIDMetadataKey])
+	return claim == "" || claim == strings.TrimSpace(metadata[MetadataLastWorkNudgeClaim])
+}
+
 // CurrentClaimBeadID returns the id of the work bead this session most recently
 // claimed through `gc hook --claim` ("" when unset). It is the read half of
 // SetCurrentClaim and the front door for `gc hook current`.

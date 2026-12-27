@@ -85,6 +85,11 @@ const MetadataLastNudgeDeliveredAt = "last_nudge_delivered_at"
 // is withdrawn; other deliveries (mail, a user's message) leave it alone.
 const MetadataLastWorkNudgeDeliveredAt = "last_work_nudge_delivered_at"
 
+// MetadataLastWorkNudgeClaim is the session-bead metadata key that records the
+// session's current claim as of MetadataLastWorkNudgeDeliveredAt, so that a
+// claim made since the notice shows (WorkNoticeUnanswered).
+const MetadataLastWorkNudgeClaim = "last_work_nudge_claim"
+
 // MetadataRuntimeThreadID and MetadataRuntimeProjectID record, for a runtime
 // that hosts the session in a thread of its own ([runtime.SessionBinding]),
 // the thread and the project that scopes it, as of the last confirmed start

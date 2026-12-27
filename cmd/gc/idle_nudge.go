@@ -169,7 +169,15 @@ func nudgeStalledPoolClaims(
 		sp:     sp,
 		drain:  drain,
 		stdout: stdout,
+		stamp:  workNudgeStamp(sessionFrontDoor(store), now),
 	})
+}
+
+// workNoticeTooRecent reports whether a work notice from any sender reached s
+// less than the backoff ago: two to one seat are at least that far apart.
+func workNoticeTooRecent(s beads.Bead, now time.Time) bool {
+	at := parseRFC3339OrZero(s.Metadata[sessionpkg.MetadataLastWorkNudgeDeliveredAt])
+	return !at.IsZero() && now.Sub(at) < idleClaimNudgeBackoff
 }
 
 // poolClaimDrain is what the claim backstop needs from its caller for the
@@ -232,6 +240,7 @@ func nudgeStalledPoolContinuations(
 			sp:         sp,
 			now:        now,
 			stdout:     stdout,
+			stamp:      workNudgeStamp(sessionFrontDoor(store), now),
 		},
 	)
 }
@@ -251,6 +260,8 @@ type poolClaimBackstop struct {
 	// unnamed-demand marker and breadcrumb instead, with no drain:
 	// unnamedDemandBackstop embeds this type and reuses them.
 	unnamed bool
+	// stamp records a delivered nudge in the session's delivery stamps.
+	stamp func(sessionID string)
 }
 
 // holdBreadcrumb names the hold breadcrumb key and log label observeHold and
@@ -273,7 +284,20 @@ type poolContinuationBackstop struct {
 	now        time.Time
 	// stdout logs a nudge that goes past a busy hold (boundedBusyHold).
 	stdout io.Writer
+	// stamp records a delivered nudge in the session's delivery stamps.
+	stamp func(sessionID string)
 }
+
+// delivered implements backstopDeliveryObserver.
+func (p poolContinuationBackstop) delivered(s beads.Bead) {
+	if p.stamp != nil {
+		p.stamp(s.ID)
+	}
+}
+
+// undelivered implements backstopDeliveryObserver: the engine's own refunds
+// stand.
+func (p poolContinuationBackstop) undelivered(beads.Bead, error) bool { return false }
 
 func (p poolContinuationBackstop) governs(s beads.Bead) bool {
 	return strings.TrimSpace(s.Metadata["pool_managed"]) == "true"
@@ -322,7 +346,7 @@ func (p poolContinuationBackstop) content(s beads.Bead) string {
 func (p poolContinuationBackstop) revalidate(s beads.Bead, sessName string, target backstopTarget) (backstopResolution, string) {
 	// The runtime look comes first: it is the cheaper read, and a busy session
 	// holds whatever the store says, for as long as boundedBusyHold lets it.
-	if p.sp == nil {
+	if p.sp == nil || workNoticeTooRecent(s, p.now) {
 		return backstopResolutionHold, ""
 	}
 	hold, overdue := boundedBusyHold(p.sp, s, sessName, continuationClaimNudgeHoldKey, p.now)
@@ -581,11 +605,25 @@ func (p poolClaimBackstop) content(s beads.Bead) string {
 	return stalledPoolClaimNudgeFor(p.cfg, s)
 }
 
+// delivered implements backstopDeliveryObserver: a delivered claim nudge is a
+// work notice, so it is stamped as one.
+func (p poolClaimBackstop) delivered(s beads.Bead) {
+	if p.stamp != nil {
+		p.stamp(s.ID)
+	}
+}
+
+// undelivered implements backstopDeliveryObserver: the engine's own refunds
+// stand.
+func (p poolClaimBackstop) undelivered(beads.Bead, error) bool { return false }
+
 // revalidate confirms, immediately before an attempt is reserved, what resolve
 // read from the tick's snapshot. That snapshot is the planner's work view and
 // can be well behind the store: on a contended store a slot that claimed its
 // trigger minutes ago can still read open there. So, in order:
 //
+//   - No work notice reached the slot within the backoff
+//     (workNoticeTooRecent).
 //   - The slot must be quiet (claimNudgeBusyHold): a nudge typed into a running
 //     turn can abort it, and a slot that is busy without having claimed is
 //     most often running the claim. A busy slot holds, and the hold names its
@@ -600,7 +638,7 @@ func (p poolClaimBackstop) content(s beads.Bead) string {
 // first tick it is quiet and its trigger reads open. The live read costs one
 // owner resolution and one Live Get per would-be delivery, never per tick.
 func (p poolClaimBackstop) revalidate(s beads.Bead, sessName string, target backstopTarget) (backstopResolution, string) {
-	if p.sp == nil {
+	if p.sp == nil || workNoticeTooRecent(s, p.now) {
 		return backstopResolutionHold, ""
 	}
 	hold, overdue := boundedBusyHold(p.sp, s, sessName, idleClaimNudgeHoldKey, p.now)

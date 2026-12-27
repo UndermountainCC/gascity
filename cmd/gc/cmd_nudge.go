@@ -1677,6 +1677,9 @@ func deliverSessionNudgeLegacy(target nudgeTarget, store beads.Store, sp runtime
 	// reports a delivered-but-unobserved submit as plain delivery.
 	if result.Delivered && store != nil {
 		stampLastNudgeDeliveredAt(sessionFrontDoor(sessStore), target.sessionID, time.Now())
+		if target.workNotice {
+			stampLastWorkNudgeDeliveredAt(sessionFrontDoor(sessStore), target.sessionID, time.Now())
+		}
 	}
 	return sessionNudgeResult{}, nil
 }
@@ -2109,8 +2112,11 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 			return sessionNudgeResult{}, err
 		}
 		work = &notice
-	} else if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
-		return sessionNudgeResult{}, err
+	} else {
+		item.TellsOfWork = target.workNotice
+		if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+			return sessionNudgeResult{}, err
+		}
 	}
 	// The observe is a session-class read; route through the session store
 	// (identity today). The enqueue above stays on its own nudge store.

@@ -1367,3 +1367,36 @@ func TestNudgeStalledPoolClaims_IgnoresPlainNamedSession(t *testing.T) {
 		t.Fatalf("Nudge calls = %d, want 0 for a plain named session", got)
 	}
 }
+
+// Rule 1: the claim backstop waits out the backoff after another sender's work
+// notice, and its own delivery is stamped as a work notice.
+func TestWorkNoticeHoldsTheClaimBackstopAndIsStampedByIt(t *testing.T) {
+	sp := runningIdleClaimFake(t, "session-a")
+	cfg := idleClaimTestCfg()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	session := idleClaimPoolSession()
+	session.Metadata["last_work_nudge_delivered_at"] = base.Format(time.RFC3339)
+	work := []beads.Bead{{ID: "work-a", Status: "open"}}
+	store := beads.NewMemStoreFrom(0, append([]beads.Bead{session}, work...), nil)
+	var out bytes.Buffer
+	tick := func(at time.Time) {
+		nudgeStalledPoolClaims(sp, cfg, store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, work, nil, at, liveClaimDrain(store, nil), &out)
+	}
+
+	tick(base)
+	tick(base.Add(idleClaimNudgeBackoff - time.Second))
+	if got := sp.CountCalls("Nudge", "session-a"); got != 0 {
+		t.Fatalf("Nudge calls inside another sender's backoff = %d, want 0", got)
+	}
+	due := base.Add(idleClaimNudgeBackoff)
+	tick(due)
+	if got := sp.CountCalls("Nudge", "session-a"); got != 1 {
+		t.Fatalf("Nudge calls = %d, want 1 once the backoff is over", got)
+	}
+	got := mustGetTestBead(t, store, session.ID).Metadata
+	for _, key := range []string{"last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
+		if got[key] != due.Format(time.RFC3339) {
+			t.Fatalf("%s = %q, want the delivery at %s", key, got[key], due.Format(time.RFC3339))
+		}
+	}
+}

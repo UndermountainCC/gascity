@@ -762,3 +762,118 @@ func TestCityRuntimeBeadReconcileTick_UnnamedDemandSuspendedNudgesNothing(t *tes
 		})
 	}
 }
+
+// workNotice stamps seat as another sender's delivered work notice does, age
+// ago.
+func (c *unnamedDemandCity) workNotice(seat beads.Bead, age time.Duration) {
+	c.t.Helper()
+	at := time.Now().Add(-age).UTC().Format(time.RFC3339)
+	for _, key := range []string{"last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
+		if err := c.store.SetMetadata(seat.ID, key, at); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+}
+
+// A work notice another sender delivered answers the pool's demand for the
+// backoff, so no other seat is nudged for the same task.
+func TestUnnamedDemand_ASeatToldByAnotherSenderAnswersTheCount(t *testing.T) {
+	c := newUnnamedDemandCity(t, 1, 2, 2)
+	told, other := c.addSeat(1, nil), c.addSeat(2, nil)
+	c.settle(told, other)
+	c.workNotice(told, 0)
+	c.tick()
+	c.wantNudges(0)
+
+	// Two tasks and one seat told: the other seat takes the second.
+	c.setCount(2)
+	c.tick()
+	c.wantNudges(1)
+	if n := len(c.nudgesTo(other)); n != 1 {
+		t.Fatalf("the seat not yet told got %d nudges, want 1", n)
+	}
+}
+
+// Another sender's work notice is one of the run's three attempts.
+func TestUnnamedDemand_AnotherSendersWorkNoticeIsAnAttempt(t *testing.T) {
+	c := newUnnamedDemandCity(t, 1, 1, 1)
+	seat := c.addSeat(1, nil)
+	c.settle(seat)
+	c.workNotice(seat, 0)
+	c.tick()
+	c.wantNudges(0)
+	for _, want := range []int{1, 2, 2} {
+		c.elapse(idleClaimNudgeBackoff, seat)
+		c.tick()
+		c.wantNudges(want)
+	}
+}
+
+// A delivery that was no work notice counts for nothing and holds the first
+// nudge only for the claim grace.
+func TestUnnamedDemand_ADeliveryThatIsNoWorkNoticeIsNoAttempt(t *testing.T) {
+	c := newUnnamedDemandCity(t, 1, 1, 1)
+	seat := c.addSeat(1, nil)
+	c.settle(seat)
+	if err := c.store.SetMetadata(seat.ID, "last_nudge_delivered_at", time.Now().Add(-2*time.Minute).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	c.tick()
+	c.wantNudges(1)
+	if got := c.seat(seat).Metadata["unnamed_demand_nudge_count"]; got != "1" {
+		t.Fatalf("attempts = %q, want 1", got)
+	}
+}
+
+// A seat that claimed since its notice answers none of the count: the next
+// task goes to another seat without waiting out its backoff.
+func TestUnnamedDemand_ASeatThatClaimedNoLongerAnswersTheCount(t *testing.T) {
+	for name, holding := range map[string]bool{"holding the work": true, "work closed": false} {
+		t.Run(name, func(t *testing.T) {
+			c := newUnnamedDemandCity(t, 1, 2, 2)
+			first, second := c.addSeat(1, nil), c.addSeat(2, nil)
+			c.settle(first, second)
+			c.tick()
+			c.tick()
+			c.wantNudges(1)
+			if holding {
+				c.claim(first)
+			}
+			if err := c.store.SetMetadata(first.ID, beadmeta.CurrentClaimBeadIDMetadataKey, "ga-claimed"); err != nil {
+				t.Fatal(err)
+			}
+			c.tick()
+			c.wantNudges(2)
+			if n := len(c.nudgesTo(second)); n != 1 {
+				t.Fatalf("second seat got %d nudges, want 1", n)
+			}
+		})
+	}
+}
+
+// Rule 4 on the controller path: a task that arrives just after a notice is
+// announced once the backoff is over, however far the old demand's run had got.
+func TestJointNudge_Rule4ControllerAnnouncesNewWorkAfterTheBackoff(t *testing.T) {
+	for name, attempts := range map[string]int{"after the first attempt": 1, "with the run spent": idleClaimNudgeMaxAttempts} {
+		t.Run(name, func(t *testing.T) {
+			c := newUnnamedDemandCity(t, 1, 1, 1)
+			seat := c.addSeat(1, nil)
+			c.settle(seat)
+			c.tick()
+			for i := 1; i < attempts; i++ {
+				c.elapse(idleClaimNudgeBackoff, seat)
+				c.tick()
+			}
+			c.wantNudges(attempts)
+
+			c.setCount(2)
+			c.tick()
+			c.elapse(idleClaimNudgeBackoff-20*time.Second, seat)
+			c.tick()
+			c.wantNudges(attempts)
+			c.elapse(20*time.Second, seat)
+			c.tick()
+			c.wantNudges(attempts + 1)
+		})
+	}
+}

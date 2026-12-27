@@ -1837,3 +1837,36 @@ func TestNudgeStalledPoolContinuations_BusyHoldReadsTheLiveTurnAndIsBounded(t *t
 		t.Fatalf("nudges %d hold %q, want the idle session nudged on its first due tick", fake.CountCalls("Nudge", sessionName), got.Metadata[continuationClaimNudgeHoldKey])
 	}
 }
+
+// Rule 1: the continuation backstop waits out the backoff after another
+// sender's work notice, and its own delivery is stamped as a work notice.
+func TestWorkNoticeHoldsTheContinuationBackstopAndIsStampedByIt(t *testing.T) {
+	const sessionName = "session-a"
+	sp := continuationRunningFake(t, sessionName)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	session := continuationPoolSession("session-bead-a", sessionName)
+	session.Metadata["last_work_nudge_delivered_at"] = base.Format(time.RFC3339)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{session}, nil)
+	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
+	var out bytes.Buffer
+	tick := func(at time.Time) {
+		nudgeStalledPoolContinuations(sp, continuationNudgeCfg(), store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, candidates, false, at, &out)
+	}
+
+	tick(base)
+	tick(base.Add(idleClaimNudgeBackoff - time.Second))
+	if got := sp.CountCalls("Nudge", sessionName); got != 0 {
+		t.Fatalf("Nudge calls inside another sender's backoff = %d, want 0", got)
+	}
+	due := base.Add(idleClaimNudgeBackoff)
+	tick(due)
+	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
+		t.Fatalf("Nudge calls = %d, want 1 once the backoff is over", got)
+	}
+	got := mustGetTestBead(t, store, session.ID).Metadata
+	for _, key := range []string{"last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
+		if got[key] != due.Format(time.RFC3339) {
+			t.Fatalf("%s = %q, want the delivery at %s", key, got[key], due.Format(time.RFC3339))
+		}
+	}
+}
