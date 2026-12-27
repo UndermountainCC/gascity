@@ -175,8 +175,8 @@ logged once. A `gc ready` read that fails sends nothing and declares the run
 skipped; the pairs that run saw wait for a later one, even when the read stays
 broken past the event window. Over damaged state the two orders differ: a
 `nudge-on-route` run with no seq mark queues nothing then, and later only records
-what it sees, while `cascade-nudge` keeps its pairs waiting and sends them, which
-can repeat a notice sent before the damage. The hold rule is
+what it sees, while `cascade-nudge-on-blocker-close` keeps its pairs waiting and
+sends them, which can repeat a notice sent before the damage. The hold rule is
 `assets/scripts/work_hold.jq`.
 
 A nudge can wait in the queue before it arrives, so `gc` applies the same rule
@@ -273,8 +273,9 @@ lift a hold.
 object reads as `{}`. The work nudges cannot tell what they had already sent,
 so the run that finds it records the pairs it sees without nudging them
 (`nudge-on-route` only when it also has no seq mark to cut history). A
-`cascade-nudge` run that cannot read `gc ready` keeps its pairs waiting instead,
-and its next run that can read it sends them. The human-gate orders send: an open gate must reach a human.
+`cascade-nudge-on-blocker-close` run that cannot read `gc ready` keeps its pairs
+waiting instead, and its next run that can read it sends them. The human-gate
+orders send: an open gate must reach a human.
 
 ## `notify-on-claims-stalled` and `notify-on-claims-resumed`
 
