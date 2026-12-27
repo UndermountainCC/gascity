@@ -734,17 +734,21 @@ func TestOrphanSweepRejectsEmptyFederatedRead(t *testing.T) {
 }
 
 // TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn: a pair takes a notice
-// gc says reached the seat since the work was seen as its own, unless the seat
-// held a bead then which is open, closed only afterwards, or cannot be read.
+// gc says reached a pool seat since the work was seen as its own. It sends again
+// when the bead the seat held then closed only afterwards or cannot be read.
+// While that bead is still open the seat is marked as holding it, and is told
+// once it closes.
 func TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn(t *testing.T) {
+	const closedAfter = `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T15:00:01Z"}]`
 	for name, tc := range map[string]struct {
 		claim, show string
 		sent        bool // a second send, without --told-since
+		holding     bool // the seat is told once the bead it holds closes
 	}{
 		"free seat":             {},
 		"bead closed before it": {claim: "ga-u", show: `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T14:59:59Z"}]`},
-		"bead still open":       {claim: "ga-u", show: `[{"id":"ga-u","status":"in_progress"}]`, sent: true},
-		"bead closed after it":  {claim: "ga-u", show: `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T15:00:01Z"}]`, sent: true},
+		"bead still open":       {claim: "ga-u", show: `[{"id":"ga-u","status":"in_progress"}]`, holding: true},
+		"bead closed after it":  {claim: "ga-u", show: closedAfter, sent: true},
 		"bead unreadable":       {claim: "ga-u", sent: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -775,6 +779,38 @@ func TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn(t *testing.T) {
 				f.wantDelivered()
 			}
 			f.wantRecorded(routeStateFile, "ga-dep|gascity/pool", true)
+			if !tc.holding {
+				return
+			}
+			pair, _ := f.state(routePendingFile)["ga-dep|gascity/pool"].(map[string]any)
+			told, _ := pair["told"].(map[string]any)
+			member, _ := told["pool-idle"].(map[string]any)
+			if member["holding"] != true {
+				t.Fatalf("the seat is not marked as holding its bead: %v", pair)
+			}
+			f.answer("events", "")
+			f.answer("show-ga-u", closedAfter)
+			f.retry()
+			f.wantDelivered("pool-idle")
 		})
 	}
+}
+
+// A target that is one session is sent again at once when gc says it was told
+// while it held a bead that is still open.
+func TestWorkNudgesResendToOneSessionThatHoldsAnOpenBead(t *testing.T) {
+	f := newOrderFake(t)
+	f.answer("events", routeEvent(1, "ga-dep", "worker-1"))
+	f.answer("ready", readyList("ga-dep"))
+	f.answer("sessions", sessions(session("worker-1", "worker", time.Hour, time.Hour)))
+	f.answer("told-worker-1", `{"held":"told","delivered_at":"2026-01-02T15:00:00Z","claim":"ga-u"}`)
+	f.answer("show-ga-u", `[{"id":"ga-u","status":"in_progress"}]`)
+	f.run(nudgeOnRouteScriptPath)
+	f.wantNudges(2)
+	calls := f.calls("gc session nudge ")
+	if !strings.Contains(calls[0], "--told-since ") || strings.Contains(calls[1], "--told-since") {
+		t.Fatalf("want one send that asks who was told, then one that does not: %q", calls)
+	}
+	f.wantDelivered("worker-1")
+	f.wantRecorded(routeStateFile, "ga-dep|worker-1", true)
 }

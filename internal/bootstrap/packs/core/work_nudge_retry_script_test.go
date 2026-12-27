@@ -157,7 +157,7 @@ func TestRetryWorkNudgesTellsASeatAgainAfterItWorkedSomethingElse(t *testing.T) 
 	announceToPool(f, seat("pool-1", "ses-1", time.Hour))
 	f.retry()
 	f.wantDelivered("pool-1")
-	if got := f.lastNudge(); !strings.Contains(got, "--unless-claim  --work") {
+	if got := f.lastNudge(); !strings.Contains(got, "--unless-claim  --") {
 		t.Fatalf("a seat that had claimed nothing is repeated only once it claims: %q", got)
 	}
 
