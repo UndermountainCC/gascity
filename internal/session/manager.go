@@ -90,6 +90,12 @@ const MetadataLastWorkNudgeDeliveredAt = "last_work_nudge_delivered_at"
 // claim made since the notice shows (WorkNoticeUnanswered).
 const MetadataLastWorkNudgeClaim = "last_work_nudge_claim"
 
+// MetadataWorkNudgeReservedAt is the session-bead metadata key that records
+// when a sender last reserved the session for a work notice it was about to
+// send (Store.ReserveWorkNudge). It holds other senders off and proves no
+// delivery: only MetadataLastWorkNudgeDeliveredAt does.
+const MetadataWorkNudgeReservedAt = "work_nudge_reserved_at"
+
 // MetadataRuntimeThreadID and MetadataRuntimeProjectID record, for a runtime
 // that hosts the session in a thread of its own ([runtime.SessionBinding]),
 // the thread and the project that scopes it, as of the last confirmed start

@@ -68,6 +68,8 @@ type unnamedDemand struct {
 	// noticeQueued reports a work notice waiting in the nudge queue for the
 	// session (queuedWorkNotices); nil reports none.
 	noticeQueued func(sessionID, continuationEpoch string) bool
+	// limit is the work notice limit every nudge goes through; nil holds none.
+	limit *workNoticeLimit
 }
 
 // unnamedDemandSeatWork is unnamedDemand.holdsWork over legs, the tick's work
@@ -116,11 +118,14 @@ func nudgeUnnamedPoolDemand(
 		return // hot reconcile path: never panic on a half-built dependency
 	}
 	pred := unnamedDemandBackstop{
-		poolClaimBackstop: poolClaimBackstop{cfg: cfg, sp: sp, now: now, stdout: stdout, unnamed: true, stamp: workNudgeStamp(sessionpkg.NewStore(store), now)},
-		demand:            demand,
+		poolClaimBackstop: poolClaimBackstop{
+			cfg: cfg, sp: sp, now: now, stdout: stdout, unnamed: true,
+			stamp: workNudgeStamp(sessionpkg.NewStore(store), now), sessions: sessionpkg.NewStore(store), limit: demand.limit,
+		},
+		demand: demand,
 	}
 	pred.settle(store, sessionBeads)
-	pred.spent = unnamedDemandSpent(sp, cfg, sessionBeads, demand, now)
+	pred.spent, pred.busyTold = unnamedDemandSpent(sp, cfg, sessionBeads, demand, now)
 	runNudgeBackstop(sp, store, pred.turnOrder(sessionBeads), nil, now, stdout, unnamedDemandNudgeLabel, pred)
 }
 
@@ -136,9 +141,11 @@ func workNudgeStamp(sessFront *sessionpkg.Store, now time.Time) func(sessionID s
 // template's demand: one being started (pending create, creating or
 // start-pending), one whose start was confirmed within the claim grace and may
 // still be on its way to claim, and one that was sent a work notice, by this
-// backstop or any other sender, and still has its backoff to claim.
-func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []beads.Bead, demand unnamedDemand, now time.Time) map[string]int {
-	spent := make(map[string]int)
+// backstop or any other sender, and still has its backoff to claim. busyTold
+// counts, per template, the seats that answer a work notice while holding work
+// of their own: they answer none of the demand.
+func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []beads.Bead, demand unnamedDemand, now time.Time) (spent, busyTold map[string]int) {
+	spent, busyTold = make(map[string]int), make(map[string]int)
 	for _, s := range sessionBeads {
 		agent := findAgentByTemplate(cfg, normalizedSessionTemplate(s, cfg))
 		if agent == nil {
@@ -149,6 +156,9 @@ func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []be
 		case poolSessionConsumesNewDemandInfo(sessionInfoFromBead(s)):
 		case !started.IsZero() && now.Sub(started) < idleClaimNudgeGrace:
 		case demand.holdsAssigned(s):
+			if sessionpkg.WorkNoticeAnswering(s.Metadata, now, idleClaimNudgeBackoff) {
+				busyTold[agent.QualifiedName()]++
+			}
 			continue // its own work answers none of the count
 		case unnamedDemandNudgeOutstanding(sp, s, now):
 		case sessionpkg.WorkNoticeUnanswered(s.Metadata, now, idleClaimNudgeBackoff) && sp.IsRunning(strings.TrimSpace(s.Metadata["session_name"])):
@@ -157,7 +167,7 @@ func unnamedDemandSpent(sp runtime.Provider, cfg *config.City, sessionBeads []be
 		}
 		spent[agent.QualifiedName()]++
 	}
-	return spent
+	return spent, busyTold
 }
 
 // unnamedDemandNudgeOutstanding reports whether s was sent a nudge that its
@@ -179,6 +189,17 @@ type unnamedDemandBackstop struct {
 	demand unnamedDemand
 	// spent is unnamedDemandSpent's count, plus each delivery this tick allows.
 	spent map[string]int
+	// busyTold is unnamedDemandSpent's second count.
+	busyTold map[string]int
+}
+
+// reserveSend implements backstopSendLimit: the pool may have as many seats
+// answering as the demand counts, besides those busy with work of their own.
+// spent holds the tick's view to that; this holds it against a notice another
+// sender has reserved or delivered since.
+func (p unnamedDemandBackstop) reserveSend(s beads.Bead, _ int, _ time.Time) (func(), workNoticeHold) {
+	template, count, _ := p.count(s)
+	return p.limit.reserve(p.sessions, workNoticeRequest{sessionID: s.ID, poolMax: atMostTold(count + p.busyTold[template])}, p.now)
 }
 
 // count is the demand the scale_check of s's template counted this tick: known

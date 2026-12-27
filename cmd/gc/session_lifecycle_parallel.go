@@ -2345,7 +2345,7 @@ func runPreparedStartCandidate(
 				if running && alive {
 					err = nil
 					if !preStartUnanswered {
-						deliverWarmReuseClaimNudge(ctx, sessFront, sp, cfg, prior, warmClaim)
+						deliverWarmReuseClaimNudge(ctx, sessFront, sp, cfg, prior, warmClaim, cityPath)
 					}
 				}
 				restorePreWakeIdentity = true
@@ -2404,7 +2404,7 @@ func runPreparedStartCandidate(
 				restorePreWakeIdentity = true
 				err = nil
 				if !preStartUnanswered {
-					deliverWarmReuseClaimNudge(ctx, sessFront, sp, cfg, prior, warmClaim)
+					deliverWarmReuseClaimNudge(ctx, sessFront, sp, cfg, prior, warmClaim, cityPath)
 				}
 			}
 		}
@@ -3244,7 +3244,7 @@ func startPreparedStartCandidate(
 					fmt.Sprintf("runtime %q identity changed during warm reuse", name), identity)
 			}
 			if !item.preWakeLivenessUnanswered {
-				deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, item.candidate.info, warmClaim)
+				deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, item.candidate.info, warmClaim, cityPath)
 			}
 			return sessionpkg.StartRuntimeWitnessUnknown, nil
 		}
@@ -3263,7 +3263,7 @@ func startPreparedStartCandidate(
 					}
 					if priorIdentity.matchesExpectedInstanceToken() {
 						if !item.preWakeLivenessUnanswered {
-							deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, prior, warmClaim)
+							deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, prior, warmClaim, cityPath)
 						}
 						return sessionpkg.StartRuntimeWitnessUnknown, errStartCandidateReusePriorIdentity
 					}
@@ -3300,7 +3300,7 @@ func startPreparedStartCandidate(
 				// re-prime a resumed or prompt-less launch, which a running slot
 				// already has.
 				if !item.preWakeLivenessUnanswered {
-					deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, item.candidate.info, warmClaim)
+					deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, item.candidate.info, warmClaim, cityPath)
 				}
 				return sessionpkg.StartRuntimeWitnessUnknown, nil
 			}
@@ -3426,7 +3426,7 @@ func startPreparedStartCandidate(
 		}
 		if priorIdentity.matchesExpectedInstanceToken() {
 			if !item.preWakeLivenessUnanswered {
-				deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, prior, warmClaim)
+				deliverWarmReuseClaimNudge(observationCtx, sessFront, sp, cfg, prior, warmClaim, cityPath)
 			}
 			return witness, errStartCandidateReusePriorIdentity
 		}
@@ -3464,13 +3464,15 @@ func deliverWarmReuseClaimNudge(
 	cfg *config.City,
 	info sessionpkg.Info,
 	warmClaim warmClaimTriggerProbe,
+	cityPath string,
 ) {
 	if sessFront == nil || strings.TrimSpace(info.ID) == "" {
 		return
 	}
 	store := sessFront.Store()
 	if raw, err := store.Get(info.ID); err == nil {
-		deliverWarmBindClaimNudge(ctx, sp, store, cfg, &raw, warmBindClaimText(cfg, raw), warmClaim)
+		limit := newWorkNoticeLimit(cityPath, cfg, 0, log.Writer())
+		deliverWarmBindClaimNudge(ctx, sp, store, cfg, &raw, warmBindClaimText(cfg, raw), warmClaim, limit)
 	}
 }
 

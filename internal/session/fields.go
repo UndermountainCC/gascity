@@ -548,6 +548,7 @@ var registry = slices.Concat([]Field{
 	same(ClassAdvisory, false, sites(legacy(srcBeads, "startupKickoffReopenMetadata")), "startup_kickoff_last_nudge_at"),
 	same(ClassAdvisory, false, sites(op("cmd/gc/cmd_nudge.go", "stampLastNudgeDeliveredAt")), MetadataLastNudgeDeliveredAt),
 	same(ClassAdvisory, false, sites(op("internal/session/store.go", "Store.RecordWorkNudge")), MetadataLastWorkNudgeDeliveredAt, MetadataLastWorkNudgeClaim),
+	same(ClassAdvisory, false, sites(op("internal/session/store.go", "Store.ReserveWorkNudge"), op("internal/session/store.go", "Store.ReleaseWorkNudge"), op("internal/session/store.go", "Store.RecordWorkNudge")), MetadataWorkNudgeReservedAt),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/usage_compute.go", "emitComputeFactForBead"), legacy("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")), "usage_compute_emitted_at"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/usage_compute.go", "CityRuntime.emitDueComputeFacts"), legacy("cmd/gc/usage_compute.go", "CityRuntime.settleClosedInterval")), "usage_model_swept_at"),
 	same(ClassAdvisory, false, sites(op(srcManager, "Manager.PersistInvocationUsageCursor")), "invocation_usage_cursor"),

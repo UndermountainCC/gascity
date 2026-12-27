@@ -587,6 +587,7 @@ func (n *cliLaneNudge) json(queued bool, id string, replayed bool) sessionNudgeJ
 		OpID:          id,
 		Key:           n.key,
 		Replayed:      replayed,
+		WorkClaim:     n.target.workClaim,
 	}
 }
 

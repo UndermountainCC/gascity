@@ -646,6 +646,27 @@ func (s *Store) SetCurrentClaim(id, beadID string) (bool, error) {
 	return true, nil
 }
 
+// ReserveWorkNudge records that a work notice is about to be sent to the
+// session at t. The record holds other senders off until it lapses
+// (WorkNoticeRecent); RecordWorkNudge and ReleaseWorkNudge clear it.
+func (s *Store) ReserveWorkNudge(id string, t time.Time) error {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return err
+	}
+	return s.ApplyPatch(b.ID, MetadataPatch{MetadataWorkNudgeReservedAt: t.UTC().Format(time.RFC3339)})
+}
+
+// ReleaseWorkNudge drops a reservation whose notice was neither typed into the
+// session nor queued for it.
+func (s *Store) ReleaseWorkNudge(id string) error {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return err
+	}
+	return s.ApplyPatch(b.ID, MetadataPatch{MetadataWorkNudgeReservedAt: ""})
+}
+
 // RecordWorkNudge records that a notice of waiting work reached the session at
 // t, together with the claim the session held then.
 func (s *Store) RecordWorkNudge(id string, t time.Time) error {
@@ -656,7 +677,35 @@ func (s *Store) RecordWorkNudge(id string, t time.Time) error {
 	return s.ApplyPatch(b.ID, MetadataPatch{
 		MetadataLastWorkNudgeDeliveredAt: t.UTC().Format(time.RFC3339),
 		MetadataLastWorkNudgeClaim:       strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]),
+		MetadataWorkNudgeReservedAt:      "",
 	})
+}
+
+// WorkNoticeRecent reports whether a work notice was delivered to the session,
+// or reserved for it, less than within before now. No second notice may follow
+// so closely, whatever the session has done since.
+func WorkNoticeRecent(metadata map[string]string, now time.Time, within time.Duration) bool {
+	return stampedWithin(metadata[MetadataLastWorkNudgeDeliveredAt], now, within) ||
+		stampedWithin(metadata[MetadataWorkNudgeReservedAt], now, within)
+}
+
+// WorkNoticeAnswering reports whether the session counts as answering a work
+// notice at now: one delivered less than within ago that it has claimed
+// nothing since (WorkNoticeUnanswered), or one reserved for it less than
+// within ago and not yet delivered.
+func WorkNoticeAnswering(metadata map[string]string, now time.Time, within time.Duration) bool {
+	if WorkNoticeUnanswered(metadata, now, within) {
+		return true
+	}
+	// A delivery clears its reservation, so one that stands is undelivered.
+	return stampedWithin(metadata[MetadataWorkNudgeReservedAt], now, within)
+}
+
+// stampedWithin reports whether raw is an RFC3339 time less than within before
+// now.
+func stampedWithin(raw string, now time.Time, within time.Duration) bool {
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	return err == nil && now.Sub(at) < within
 }
 
 // WorkNoticeUnanswered reports whether the last work notice recorded in a

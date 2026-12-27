@@ -153,7 +153,7 @@ func (c *unnamedDemandCity) tick() {
 func (c *unnamedDemandCity) elapse(d time.Duration, seats ...beads.Bead) {
 	c.t.Helper()
 	for _, seat := range seats {
-		for _, key := range []string{"unnamed_demand_nudge_at", "last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
+		for _, key := range []string{"unnamed_demand_nudge_at", "last_nudge_delivered_at", "last_work_nudge_delivered_at", "work_nudge_reserved_at"} {
 			at := c.seat(seat).Metadata[key]
 			if at == "" {
 				continue

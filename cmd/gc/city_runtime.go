@@ -3733,7 +3733,11 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		claimWorkStoreRefs := make([]string, len(claimWork))
 		copy(claimWorkStoreRefs, assignedWorkStoreRefs)
 		copy(claimWorkStoreRefs[len(assignedWorkBeads):], result.ReadyUnassignedRoutedWorkStoreRefs)
-		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain), cr.stdout)
+		// A tick never waits for the work notice lock.
+		limit := newWorkNoticeLimit(cr.cityPath, cr.cfg, 0, cr.stdout)
+		claimDrain := poolClaimDrainOver(cr.workLegs(), cr.requestExecutionStalledDrain)
+		claimDrain.limit = limit
+		nudgeStalledPoolClaims(cr.sp, cr.cfg, sessStore, stalledPoolBeads, claimWork, claimWorkStoreRefs, time.Now(), claimDrain, cr.stdout)
 		nudgeUnnamedPoolDemand(cr.sp, cr.cfg, sessStore, stalledPoolBeads, unnamedDemand{
 			counts:       result.UnnamedDemandCounts,
 			assignedWork: result.AssignedWorkBeads,
@@ -3742,6 +3746,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 				return cr.sessionDrains != nil && cr.sessionDrains.get(id) != nil
 			},
 			noticeQueued: queuedWorkNotices(cr.cityPath, time.Now(), cr.stdout),
+			limit:        limit,
 		}, time.Now(), cr.stdout)
 		nudgeStalledPoolContinuations(
 			cr.sp,
@@ -3754,6 +3759,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 				result.ContinuationClaimQueryPartial,
 			time.Now(),
 			cr.stdout,
+			limit,
 		)
 		// The claim-without-execution lane. Both backstops above end at the
 		// claim; this one starts there. It reads the UNFILTERED assigned-work
