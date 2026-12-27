@@ -1027,38 +1027,83 @@ func TestJointNudge_UndeliveredQueuedNoticeIsAnnouncedAgain(t *testing.T) {
 	}
 }
 
-// Two orders, one after the other, queue one notice for the seat. The second
-// pair waits, and gets its own notice after the first one's cooldown.
+// Two orders announce one bead, one after the other, and queue one notice for
+// the seat. That notice is the second pair's too: the bead was free all along,
+// so it is not sent again. A bead held and released after the delivery, and
+// another bead, each get a notice of their own.
 func TestJointNudge_SecondOrderWaitsBehindQueuedNotice(t *testing.T) {
-	j := newQueuedJointNudgeCity(t)
-	seat := j.seatWithActivity(time.Hour)
-	route, cascade := jointAnnouncements(t)["route"], jointAnnouncements(t)["cascade routed"]
-
-	j.fire(seat, route.announce(j, seat))
-	j.wantQueued(1)
-	j.fire(seat, cascade.announce(j, seat))
-	j.wantScriptNudges(2, seat)
-	j.wantQueued(1)
-	j.wantPending(cascade.pending, cascade.pair, true)
-
-	j.deliverQueued(seat)
-	if n := j.typed(seat); n != 1 {
-		t.Fatalf("typed %d times, want one delivery", n)
+	ready := func(j *jointNudgeCity, b beads.Bead) {
+		j.t.Helper()
+		rows, err := json.Marshal([]beads.Bead{b})
+		if err != nil {
+			j.t.Fatal(err)
+		}
+		j.answer("ready", string(rows))
 	}
-	j.fire(seat, cascade.otherBead(t)) // inside the cooldown
-	j.wantScriptNudges(2, seat)
-	j.wantPending(cascade.pending, cascade.pair, true)
-
-	j.elapse(3*time.Minute+5*time.Second, seat)
-	j.fire(seat, cascade.otherBead(t))
-	j.wantScriptNudges(3, seat)
-	j.wantQueued(1)
-	j.deliverQueued(seat)
-	if n := j.typed(seat); n != 2 {
-		t.Fatalf("typed %d times, want the waiting pair's own delivery", n)
+	routed := func(id string, labels ...string) beads.Bead {
+		return beads.Bead{ID: id, Status: "open", Labels: labels, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}}
 	}
-	j.fire(seat, cascade.otherBead(t))
-	j.wantPending(cascade.pending, cascade.pair, false)
+	setup := func(t *testing.T) (*jointNudgeCity, beads.Bead, jointAnnouncement) {
+		j := newQueuedJointNudgeCity(t)
+		seat := j.seatWithActivity(time.Hour)
+		route, cascade := jointAnnouncements(t)["route"], jointAnnouncements(t)["cascade routed"]
+
+		j.fire(seat, route.announce(j, seat))
+		j.wantQueued(1)
+		j.fire(seat, cascade.announce(j, seat))
+		j.wantScriptNudges(2, seat)
+		j.wantQueued(1)
+		j.wantPending(cascade.pending, cascade.pair, true)
+
+		j.deliverQueued(seat)
+		if n := j.typed(seat); n != 1 {
+			t.Fatalf("typed %d times, want one delivery", n)
+		}
+		j.fire(seat, cascade.otherBead(t)) // inside the cooldown
+		j.wantPending(cascade.pending, cascade.pair, true)
+		return j, seat, cascade
+	}
+	wantSecond := func(j *jointNudgeCity, seat beads.Bead) {
+		j.t.Helper()
+		j.wantQueued(1)
+		j.deliverQueued(seat)
+		if n := j.typed(seat); n != 2 {
+			j.t.Fatalf("typed %d times, want a second notice", n)
+		}
+	}
+	wantShared := func(j *jointNudgeCity, seat beads.Bead, cascade jointAnnouncement) {
+		j.t.Helper()
+		j.elapse(3*time.Minute+5*time.Second, seat)
+		j.fire(seat, cascade.otherBead(t))
+		j.wantQueued(0)
+		j.wantPending(cascade.pending, cascade.pair, false)
+		if n := j.typed(seat); n != 1 {
+			j.t.Fatalf("typed %d times, want the one notice both pairs share", n)
+		}
+	}
+
+	t.Run("the same bead gets no second notice, another bead its own", func(t *testing.T) {
+		j, seat, cascade := setup(t)
+		wantShared(j, seat, cascade)
+
+		late := routed("ga-late")
+		ready(j, late)
+		j.storeReadyBead(late)
+		j.fire(seat, jointBeadEvent(t, events.BeadUpdated, late))
+		wantSecond(j, seat)
+	})
+	t.Run("the same bead held and released gets a new notice", func(t *testing.T) {
+		j, seat, cascade := setup(t)
+
+		ready(j, routed(jointBead, "hold:mayor"))
+		j.fire(seat, cascade.otherBead(t))
+		j.wantPending(cascade.pending, cascade.pair, true)
+
+		ready(j, routed(jointBead))
+		j.elapse(3*time.Minute+5*time.Second, seat)
+		j.fire(seat, cascade.otherBead(t))
+		wantSecond(j, seat)
+	})
 }
 
 // hideQueue moves the queue file aside until the returned function runs: what
@@ -1083,6 +1128,26 @@ func (j *jointNudgeCity) hideQueue() func() {
 func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
 	j.t.Helper()
 	j.unnamedDemandCity.elapse(d, seats...)
+	j.editPending(func(_ string, pair map[string]any) {
+		pair["since"] = pair["since"].(float64) - d.Seconds()
+		for _, key := range []string{"due", "open"} {
+			if at, ok := pair[key].(float64); ok {
+				pair[key] = at - d.Seconds()
+			}
+		}
+		notices, _ := pair["notices"].(map[string]any)
+		for _, raw := range notices {
+			notice := raw.(map[string]any)
+			notice["at"] = notice["at"].(float64) - d.Seconds()
+			notice["expires"] = notice["expires"].(float64) - d.Seconds()
+		}
+	})
+}
+
+// editPending rewrites every waiting pair the orders' pending files hold with
+// edit, which gets the pair's file and key as its id.
+func (j *jointNudgeCity) editPending(edit func(id string, pair map[string]any)) {
+	j.t.Helper()
 	paths, err := filepath.Glob(filepath.Join(j.cityPath, ".gc", "runtime", "packs", "*", "*-pending.json"))
 	if err != nil {
 		j.t.Fatal(err)
@@ -1096,17 +1161,8 @@ func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
 		if err := json.Unmarshal(data, &pending); err != nil {
 			j.t.Fatal(err)
 		}
-		for _, pair := range pending {
-			pair["since"] = pair["since"].(float64) - d.Seconds()
-			if due, ok := pair["due"].(float64); ok {
-				pair["due"] = due - d.Seconds()
-			}
-			notices, _ := pair["notices"].(map[string]any)
-			for _, raw := range notices {
-				notice := raw.(map[string]any)
-				notice["at"] = notice["at"].(float64) - d.Seconds()
-				notice["expires"] = notice["expires"].(float64) - d.Seconds()
-			}
+		for key, pair := range pending {
+			edit(path+" "+key, pair)
 		}
 		if data, err = json.Marshal(pending); err != nil {
 			j.t.Fatal(err)
@@ -1398,8 +1454,10 @@ type jointClock struct {
 	seats  []beads.Bead
 	at     time.Duration
 	seen   []int
-	log    []string // "m:ss <seat letter>"
+	log    []string        // "m:ss <seat letter>"
+	told   []time.Duration // the clock times of log
 	stamps map[string]jointStamp
+	opens  map[string]jointStamp // by pending pair
 }
 
 func newJointClock(t *testing.T, seats int) *jointClock {
@@ -1408,7 +1466,7 @@ func newJointClock(t *testing.T, seats int) *jointClock {
 	j.live = true
 	j.answer("live", "")
 	j.cfg.Agents[jointWorkerIndex(t, j.cfg)].MinActiveSessions = intPtr(seats)
-	c := &jointClock{j: j, seen: make([]int, seats), stamps: map[string]jointStamp{}}
+	c := &jointClock{j: j, seen: make([]int, seats), stamps: map[string]jointStamp{}, opens: map[string]jointStamp{}}
 	for slot := 1; slot <= seats; slot++ {
 		seat := j.addSeat(slot, nil)
 		j.sp.WaitForIdleErrors[seat.Metadata["session_name"]] = nil
@@ -1420,7 +1478,8 @@ func newJointClock(t *testing.T, seats int) *jointClock {
 	return c
 }
 
-// note dates at clock time at every session time written since the last note.
+// note dates at clock time at every session time, and every waiting pair's
+// .open, written since the last note.
 func (c *jointClock) note(at time.Duration) {
 	c.j.t.Helper()
 	for _, seat := range c.seats {
@@ -1435,9 +1494,19 @@ func (c *jointClock) note(at time.Duration) {
 			}
 		}
 	}
+	c.j.editPending(func(id string, pair map[string]any) {
+		open, ok := pair["open"].(float64)
+		if !ok {
+			delete(c.opens, id)
+			return
+		}
+		if value := strconv.FormatInt(int64(open), 10); value != c.opens[id].value {
+			c.opens[id] = jointStamp{value: value, at: at}
+		}
+	})
 }
 
-// restate writes every session time anew, as old as it is on the clock. The
+// restate writes every dated time anew, as old as it is on the clock. The
 // real time the steps take would otherwise age them too, and times of one clock
 // instant would order by chance.
 func (c *jointClock) restate() {
@@ -1457,6 +1526,16 @@ func (c *jointClock) restate() {
 			c.stamps[id] = stamp
 		}
 	}
+	c.j.editPending(func(id string, pair map[string]any) {
+		open, ok := c.opens[id]
+		if _, held := pair["open"]; !ok || !held {
+			return
+		}
+		second := now.Add(open.at - c.at).Unix()
+		pair["open"] = second
+		open.value = strconv.FormatInt(second, 10)
+		c.opens[id] = open
+	})
 }
 
 // step runs do at the present clock time and records who it told.
@@ -1469,6 +1548,7 @@ func (c *jointClock) step(do func()) {
 		for ; c.seen[i] < c.j.typed(seat); c.seen[i]++ {
 			seconds := int(c.at / time.Second)
 			c.log = append(c.log, fmt.Sprintf("%d:%02d %c", seconds/60, seconds%60, 'A'+i))
+			c.told = append(c.told, c.at)
 		}
 	}
 }
@@ -1550,15 +1630,15 @@ func (c *jointClock) want(want ...string) {
 
 // Three idle seats, one task nobody takes, told by the controller and then by
 // nudge-on-route. No seat gets two notices within the backoff. The controller
-// gives each seat its three attempts, the order's counted; the retry order then
-// gives A and C, which the pair had not told itself, its one first notice; after
-// that one seat per re-arm.
+// gives each seat its three attempts, the order's counted; a seat that heard
+// since the task was free counts that notice as the pair's own; after that one
+// seat per re-arm.
 func TestJointNudge_OneTaskThreeSeatsControllerFirst(t *testing.T) {
 	c := newJointClock(t, 3)
 	c.controllerFirst(1)
 	c.run(50 * time.Minute)
 	c.want("0:00 A", "0:08 B", "3:30 C", "6:30 A", "9:30 B", "12:30 C", "15:30 A", "18:30 B", "21:30 C",
-		"25:00 A", "28:00 C", "48:30 B")
+		"45:30 A", "48:30 B")
 }
 
 // The same, claimed 5m04s after the first notice: the claim stops everything.
@@ -1582,7 +1662,7 @@ func TestJointNudge_OneTaskThreeSeatsOrderFirst(t *testing.T) {
 	c.orderFirst(1)
 	c.run(50 * time.Minute)
 	c.want("0:00 A", "0:00 B", "3:00 C", "6:00 A", "9:00 B", "12:00 C", "15:00 A", "18:00 B", "21:00 C",
-		"24:00 C", "45:00 A", "48:00 B")
+		"45:00 A", "48:00 B")
 }
 
 // With no controller reminder the orders tell each seat once, and no more.
@@ -1599,7 +1679,7 @@ func TestJointNudge_OneTaskOneSeat(t *testing.T) {
 		start func(*jointClock, int)
 		want  []string
 	}{
-		"controller first": {(*jointClock).controllerFirst, []string{"0:00 A", "3:00 A", "6:00 A", "9:00 A", "39:00 A"}},
+		"controller first": {(*jointClock).controllerFirst, []string{"0:00 A", "3:00 A", "6:00 A", "36:00 A"}},
 		"order first":      {(*jointClock).orderFirst, []string{"0:00 A", "3:00 A", "6:00 A", "36:00 A"}},
 	}
 	for name, tc := range cases {
@@ -1626,8 +1706,8 @@ func TestJointNudge_ThreeTasksThreeSeats(t *testing.T) {
 		start func(*jointClock, int)
 		want  []string
 	}{
-		"controller first": {(*jointClock).controllerFirst, round("0:00", "3:00", "6:00", "9:00", "12:00", "15:00")},
-		"order first":      {(*jointClock).orderFirst, round("0:00", "3:00", "6:00", "9:00", "12:00", "42:00")},
+		"controller first": {(*jointClock).controllerFirst, round("0:00", "3:00", "6:00", "36:00")},
+		"order first":      {(*jointClock).orderFirst, round("0:00", "3:00", "6:00", "36:00")},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1704,6 +1784,216 @@ func TestJointNudge_StaleClosedClaimDoesNotRepeatTheNotice(t *testing.T) {
 	c.order(1)
 	c.run(40 * time.Minute)
 	c.want("0:00 A")
+}
+
+// claimStamp gives seat the claim of bead id, which `gc bd show` answers with
+// show.
+func (j *jointNudgeCity) claimStamp(seat beads.Bead, id, show string) {
+	j.t.Helper()
+	if err := j.store.SetMetadata(seat.ID, beadmeta.CurrentClaimBeadIDMetadataKey, id); err != nil {
+		j.t.Fatal(err)
+	}
+	j.answer("show-"+id, show)
+}
+
+// otherWorkNotice sends seat a work notice for other work, as a person's
+// `gc session nudge --work` does.
+func (j *jointNudgeCity) otherWorkNotice(seat beads.Bead) {
+	j.t.Helper()
+	before := j.typed(seat)
+	var stdout, stderr bytes.Buffer
+	args := []string{"--city", j.cityPath, "session", "nudge", "--delivery", "immediate", seat.Metadata["session_name"], "other work is waiting", "--work"}
+	clearBuiltinImportWarningCache()
+	if code := run(args, &stdout, &stderr); code != 0 {
+		j.t.Fatalf("gc %q = %d\n%s", args, code, stderr.String())
+	}
+	if j.typed(seat) != before+1 {
+		j.t.Fatalf("the notice was not typed: %s", stdout.String())
+	}
+}
+
+// resettle lets the claim grace pass again, which a new claim stamp restarts.
+func (c *jointClock) resettle() {
+	c.j.t.Helper()
+	c.j.settle(c.seats...)
+	c.note(-2 * idleClaimNudgeGrace)
+}
+
+// ready makes rows the beads `gc ready` answers.
+func (c *jointClock) ready(rows ...beads.Bead) {
+	c.j.t.Helper()
+	data, err := json.Marshal(rows)
+	if err != nil {
+		c.j.t.Fatal(err)
+	}
+	c.j.answer("ready", string(data))
+}
+
+// wantOneMore fails unless exactly two notices were typed: first, and one more
+// from from to to on the clock.
+func (c *jointClock) wantOneMore(first string, from, to time.Duration) {
+	c.j.t.Helper()
+	if len(c.log) != 2 || c.log[0] != first || c.told[1] < from || c.told[1] > to {
+		c.j.t.Fatalf("told at %q, want %q and one more from %s to %s\ncontroller log:\n%s", c.log, first, from, to, c.j.log.String())
+	}
+}
+
+// With no controller reminder, one firing for three tasks and three seats is
+// three notices, not one per task and seat.
+func TestJointNudge_NoControllerReminderThreeTasksAreThreeNotices(t *testing.T) {
+	c := newJointClock(t, 3)
+	c.j.setCount(0)
+	c.order(3)
+	c.run(40 * time.Minute)
+	c.want("0:00 A", "0:00 B", "0:00 C")
+}
+
+// A seat told of a backlog hears of the rest once it has claimed and closed a
+// task.
+func TestJointNudge_NoControllerReminderBacklogIsToldAgainAfterAClaim(t *testing.T) {
+	c := newJointClock(t, 1)
+	c.j.setCount(0)
+	c.order(3)
+	c.run(10 * time.Minute)
+	c.want("0:00 A")
+	c.j.claimStamp(c.seats[0], "ga-task0", `[{"id":"ga-task0","status":"closed","closed_at":"2000-01-01T00:00:00Z"}]`)
+	routed := map[string]string{beadmeta.RoutedToMetadataKey: "worker"}
+	c.ready(beads.Bead{ID: "ga-task1", Status: "open", Metadata: routed}, beads.Bead{ID: "ga-task2", Status: "open", Metadata: routed})
+	c.run(25 * time.Minute)
+	c.wantOneMore("0:00 A", 10*time.Minute, 16*time.Minute)
+}
+
+// The controller tells a seat that keeps the claim stamp of a bead it closed,
+// after the order saw the work and found the seat busy: the pair takes that
+// notice as its own, and the retries over 40 minutes add none.
+func TestJointNudge_ControllerNoticeWithAStaleClaimIsNotRepeated(t *testing.T) {
+	c := newJointClock(t, 1)
+	seat := c.seats[0]
+	c.j.claimStamp(seat, "ga-old", `[{"id":"ga-old","status":"closed","closed_at":"2000-01-01T00:00:00Z"}]`)
+	c.resettle()
+	c.j.active(seat, 0)
+	c.order(1)
+	c.j.active(seat, time.Hour)
+	c.advance(8 * time.Second)
+	c.tick()
+	c.j.setCount(0)
+	c.run(40 * time.Minute)
+	c.want("0:08 A")
+}
+
+// A seat the controller tells while it holds open work is told again, once,
+// after that work closes: it could not take the new task then. A notice from
+// before the order's first look at the task does not count for the order.
+func TestJointNudge_NoticeToABusyHandedSeatIsRepeatedOnceAfterItsWorkCloses(t *testing.T) {
+	const open = `[{"id":"ga-u","status":"in_progress"}]`
+	const closed = `[{"id":"ga-u","status":"closed","closed_at":"2099-01-01T00:00:00Z"}]`
+	t.Run("closed after the order has seen the task", func(t *testing.T) {
+		c := newJointClock(t, 1)
+		seat := c.seats[0]
+		c.j.claimStamp(seat, "ga-u", open)
+		c.resettle()
+		c.j.active(seat, 0)
+		c.order(1)
+		c.j.active(seat, time.Hour)
+		c.advance(8 * time.Second)
+		c.tick()
+		c.j.setCount(0)
+		c.run(5 * time.Minute)
+		c.want("0:08 A")
+		c.j.answer("show-ga-u", closed)
+		c.run(40 * time.Minute)
+		c.wantOneMore("0:08 A", 5*time.Minute, 15*time.Minute)
+	})
+	t.Run("closed before the order's first look", func(t *testing.T) {
+		c := newJointClock(t, 1)
+		c.j.claimStamp(c.seats[0], "ga-u", open)
+		c.resettle()
+		c.tick()
+		c.j.setCount(0)
+		c.j.answer("show-ga-u", closed)
+		c.advance(8 * time.Second)
+		c.order(1)
+		c.run(40 * time.Minute)
+		c.wantOneMore("0:00 A", 3*time.Minute, 9*time.Minute)
+	})
+}
+
+// A seat the controller told of other work while a task was held is told of
+// that task after its release.
+func TestJointNudge_HeldTaskIsToldAfterAControllerNotice(t *testing.T) {
+	c := newJointClock(t, 1)
+	held := beads.Bead{ID: "ga-held", Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}}
+	c.j.storeReadyBead(held)
+	released := held
+	held.Labels = []string{"hold:mayor"}
+	c.ready(held)
+	c.step(func() { c.j.fire(c.seats[0], jointBeadEvent(t, events.BeadUpdated, held)) })
+	c.tick()
+	c.j.setCount(0)
+	c.run(5 * time.Minute)
+	c.want("0:00 A")
+	c.ready(released)
+	c.run(20 * time.Minute)
+	c.wantOneMore("0:00 A", 5*time.Minute, 11*time.Minute)
+}
+
+// A reservation without a delivery does not count as told: the seat hears once
+// it lapses.
+func TestJointNudge_ReservationWithoutDeliveryDoesNotCountAsTold(t *testing.T) {
+	c := newJointClock(t, 1)
+	c.j.setCount(0)
+	seat := c.seats[0]
+	c.j.active(seat, 0)
+	c.order(1)
+	c.j.active(seat, time.Hour)
+	c.step(func() {
+		if err := c.j.store.SetMetadata(seat.ID, "work_nudge_reserved_at", time.Now().UTC().Format(time.RFC3339)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	c.run(20 * time.Minute)
+	if len(c.log) != 1 || c.told[0] < 3*time.Minute || c.told[0] > 6*time.Minute {
+		t.Fatalf("told at %q, want once, from 3:00 to 6:00", c.log)
+	}
+}
+
+// A notice for other work, delivered after the order saw an assigned bead,
+// counts for that bead only on a seat that stamps its claims, and only if the
+// seat was free of work then.
+func TestJointNudge_AssignedWorkAfterANoticeForOtherWork(t *testing.T) {
+	cases := map[string]struct {
+		extra map[string]string
+		claim string
+		want  int
+	}{
+		"pool seat":                    {want: 1},
+		"pool seat holding other work": {claim: "ga-u", want: 2},
+		"named session":                {extra: map[string]string{"configured_named_session": "true", "session_origin": "named"}, want: 2},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			j := newJointNudgeCity(t, "local", "claude")
+			j.live = true
+			j.answer("live", "")
+			seat := j.addSeat(1, tc.extra)
+			j.sp.WaitForIdleErrors[seat.Metadata["session_name"]] = nil
+			if tc.claim != "" {
+				j.claimStamp(seat, tc.claim, `[{"id":"ga-u","status":"in_progress"}]`)
+			}
+			j.active(seat, 0)
+			a := jointAnnouncements(t)["cascade assigned"]
+			j.fire(seat, a.announce(j, seat))
+			j.wantPending(a.pending, a.pair, true)
+			j.active(seat, time.Hour)
+			j.otherWorkNotice(seat)
+
+			j.elapse(3*time.Minute+5*time.Second, seat)
+			j.retry()
+			if n := j.typed(seat); n != tc.want {
+				t.Fatalf("typed %d notices, want %d", n, tc.want)
+			}
+		})
+	}
 }
 
 // A queued --work line that is not a work notice (a claude session queues

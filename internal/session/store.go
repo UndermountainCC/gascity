@@ -704,11 +704,17 @@ func WorkNoticeAnswering(metadata map[string]string, now time.Time, within time.
 // WorkNoticeSince reports whether a work notice reached the session at or after
 // since, to the second, and the session has claimed nothing since that notice.
 // It answers the recorded delivery time and the claim held then ("" for none),
-// and ok false otherwise. A reservation is not a delivery and does not count.
+// and ok false otherwise. A reservation is not a delivery and does not count,
+// nor does a notice delivered before the session last woke: that conversation
+// is gone.
 func WorkNoticeSince(metadata map[string]string, since time.Time) (deliveredAt, claim string, ok bool) {
 	deliveredAt = strings.TrimSpace(metadata[MetadataLastWorkNudgeDeliveredAt])
 	at, err := time.Parse(time.RFC3339, deliveredAt)
 	if err != nil || at.Unix() < since.Unix() {
+		return "", "", false
+	}
+	woke, err := time.Parse(time.RFC3339, strings.TrimSpace(metadata["last_woke_at"]))
+	if err == nil && at.Before(woke) {
 		return "", "", false
 	}
 	claim = strings.TrimSpace(metadata[MetadataLastWorkNudgeClaim])

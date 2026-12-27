@@ -40,8 +40,9 @@ const (
 // orderFake is a fake gc whose answers are files, so a test can change them
 // between two runs of a script over one state dir.
 //
-// Its session nudge reads two files per member: claim-<member>, the bead that
-// seat has claimed, and hold-<member>, why gc holds the notice. As gc does, it
+// Its session nudge reads three files per member: claim-<member>, the bead that
+// seat has claimed, hold-<member>, why gc holds the notice, and told-<member>,
+// the work_notice gc answers to --told-since. As gc does, it
 // holds a notice sent --unless-claim the bead the seat still has claimed. Each
 // nudge it delivers is appended to delivered. With old-gc present it rejects
 // the flags an earlier gc does not know.
@@ -77,6 +78,12 @@ nudge() {
     member="$3"
     if [ -e "$D/old-gc" ]; then
         case "$*" in *--pool-max-told*|*--unless-claim*|*--told-since*) echo 'unknown flag' >&2; exit 1 ;; esac
+    fi
+    if [ -f "$D/told-$member" ]; then
+        case "$*" in *--told-since*)
+            printf '{"schema_version":"1","ok":false,"error":{"code":"work_notice_held","message":"held","exit_code":1},"work_notice":%s}\n' "$(cat "$D/told-$member")"
+            exit 1 ;;
+        esac
     fi
     claim=""
     [ ! -f "$D/claim-$member" ] || claim="$(cat "$D/claim-$member")"
@@ -723,5 +730,51 @@ func TestOrphanSweepRejectsEmptyFederatedRead(t *testing.T) {
 	setup := `FEDERATED_READ_ERROR=""; gc() { return 0; }`
 	if runShellFunction(t, "assets/scripts/orphan-sweep.sh", "read_federated_claims", "", setup, out) == 0 {
 		t.Fatal("read_federated_claims accepted an empty answer")
+	}
+}
+
+// TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn: a pair takes a notice
+// gc says reached the seat since the work was seen as its own, unless the seat
+// held a bead then which is open, closed only afterwards, or cannot be read.
+func TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		claim, show string
+		sent        bool // a second send, without --told-since
+	}{
+		"free seat":             {},
+		"bead closed before it": {claim: "ga-u", show: `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T14:59:59Z"}]`},
+		"bead still open":       {claim: "ga-u", show: `[{"id":"ga-u","status":"in_progress"}]`, sent: true},
+		"bead closed after it":  {claim: "ga-u", show: `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T15:00:01Z"}]`, sent: true},
+		"bead unreadable":       {claim: "ga-u", sent: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newOrderFake(t)
+			f.answer("events", routeEvent(1, "ga-dep", "gascity/pool"))
+			f.answer("ready", readyList("ga-dep"))
+			f.answer("sessions", `{"sessions":[`+sessionRow("pool-idle", time.Hour, time.Hour)+`]}`)
+			f.answer("told-pool-idle", fmt.Sprintf(`{"held":"told","delivered_at":"2026-01-02T15:00:00Z","claim":%q}`, tc.claim))
+			if tc.show != "" {
+				f.answer("show-ga-u", tc.show)
+			}
+			f.run(nudgeOnRouteScriptPath)
+			calls := f.calls("gc session nudge ")
+			want := 1
+			if tc.sent {
+				want = 2
+			}
+			f.wantNudges(want)
+			if !strings.Contains(calls[0], "--told-since ") {
+				t.Fatalf("the first send does not ask who was told: %q", calls[0])
+			}
+			if tc.sent {
+				if strings.Contains(calls[1], "--told-since") {
+					t.Fatalf("the second send asks again: %q", calls[1])
+				}
+				f.wantDelivered("pool-idle")
+			} else {
+				f.wantDelivered()
+			}
+			f.wantRecorded(routeStateFile, "ga-dep|gascity/pool", true)
+		})
 	}
 }

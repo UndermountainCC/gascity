@@ -125,3 +125,50 @@ func TestStoreRecordWorkNudgeKeepsTheClaimAndClearsTheReservation(t *testing.T) 
 		t.Fatalf("after delivery: %v, want the stamp, the claim and no reservation", got)
 	}
 }
+
+func TestWorkNoticeSince(t *testing.T) {
+	since := time.Date(2026, 1, 2, 15, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return since.Add(d).Format(time.RFC3339) }
+	claim := beadmeta.CurrentClaimBeadIDMetadataKey
+
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		claim    string
+		ok       bool
+	}{
+		{name: "never told"},
+		{name: "told before", metadata: map[string]string{MetadataLastWorkNudgeDeliveredAt: at(-time.Second)}},
+		{name: "told in that second", metadata: map[string]string{MetadataLastWorkNudgeDeliveredAt: at(0)}, ok: true},
+		{
+			name: "told long after, holding the same claim",
+			metadata: map[string]string{
+				MetadataLastWorkNudgeDeliveredAt: at(time.Hour),
+				MetadataLastWorkNudgeClaim:       "w-1",
+				claim:                            "w-1",
+			},
+			claim: "w-1", ok: true,
+		},
+		{name: "told, then claimed", metadata: map[string]string{MetadataLastWorkNudgeDeliveredAt: at(time.Minute), claim: "w-1"}},
+		{name: "reserved only", metadata: map[string]string{MetadataWorkNudgeReservedAt: at(time.Minute)}},
+		{name: "told before the session woke", metadata: map[string]string{
+			MetadataLastWorkNudgeDeliveredAt: at(time.Minute),
+			"last_woke_at":                   at(2 * time.Minute),
+		}},
+		{name: "told in the second the session woke", metadata: map[string]string{
+			MetadataLastWorkNudgeDeliveredAt: at(time.Minute),
+			"last_woke_at":                   at(time.Minute),
+		}, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deliveredAt, held, ok := WorkNoticeSince(tc.metadata, since)
+			want := ""
+			if tc.ok {
+				want = tc.metadata[MetadataLastWorkNudgeDeliveredAt]
+			}
+			if ok != tc.ok || deliveredAt != want || held != tc.claim {
+				t.Fatalf("WorkNoticeSince = %q, %q, %v; want %q, %q, %v", deliveredAt, held, ok, want, tc.claim, tc.ok)
+			}
+		})
+	}
+}
