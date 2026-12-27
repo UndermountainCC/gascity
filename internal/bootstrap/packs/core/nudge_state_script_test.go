@@ -470,17 +470,17 @@ func TestWorkNudgesWaitForAReadableReadyList(t *testing.T) {
 
 // An unreadable ready list proves no dependent claimable. The cascade sends
 // nothing and records nothing for the pair, leaves a damaged state file as it
-// found it, and still writes a healthy one back.
+// found it, and still writes a healthy one back. The pair waits, and the next
+// run that can read the list sends it once, damaged state file or not.
 func TestCascadeNudgeWaitsForAReadableReadyList(t *testing.T) {
 	const earlier = "ga-old|ga-done"
 	healthy := `{"` + earlier + `":"` + time.Now().UTC().Format(time.RFC3339) + `"}`
 	for name, tc := range map[string]struct {
-		state    string
-		damaged  bool
-		restored int
+		state   string
+		damaged bool
 	}{
-		"damaged state": {state: "\n", damaged: true, restored: 0},
-		"healthy state": {state: healthy, restored: 1},
+		"damaged state": {state: "\n", damaged: true},
+		"healthy state": {state: healthy},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newOrderFake(t)
@@ -512,8 +512,11 @@ func TestCascadeNudgeWaitsForAReadableReadyList(t *testing.T) {
 			}
 			f.answer("ready", readyList("ga-dep"))
 			f.run(cascadeNudgeScriptPath)
-			f.wantNudges(tc.restored)
+			f.wantNudges(1)
 			f.wantRecorded(cascadeStateFile, "ga-blk|ga-dep", true)
+
+			f.run(cascadeNudgeScriptPath)
+			f.wantNudges(1)
 		})
 	}
 }
