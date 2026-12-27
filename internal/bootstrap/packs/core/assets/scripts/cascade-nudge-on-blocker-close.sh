@@ -117,6 +117,12 @@ EVENTS="$(gc events --type bead.closed --since "$LOOKBACK" 2>/dev/null)" || exit
 BLOCKERS="$(printf '%s\n' "$EVENTS" \
     | jq -r '.payload.bead.id // empty' 2>/dev/null | sort -u)" || BLOCKERS=""
 
+# Another order may be sending from a waiting list: wait for it, since only
+# this run has these events. Past the wait it goes on without the lock, and gc
+# still limits the notices a session is sent.
+work_lock "$PACK_STATE_DIR/work-nudge.lock" "$WORK_NUDGE_LOCK_WAIT" ||
+    echo "cascade-nudge-on-blocker-close: the work nudge lock is still held; going on without it" >&2
+
 # Load dedup state (object mapping "<blocker>|<dependent>" -> ISO timestamp).
 load_state "$STATE_FILE"
 load_pending "$PENDING_PATH"

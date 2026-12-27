@@ -23,6 +23,7 @@ none requires per-city configuration.
 | `binding-snapshot` | cooldown 6h | Snapshot a split city's infrastructure binding (`gc storage snapshot --binding --keep 4` into the pack state dir); does nothing on a city with no binding |
 | **`nudge-on-route`** | **event `bead.updated`** | **Nudge the target session when a bead is routed to it** |
 | **`cascade-nudge-on-blocker-close`** | **event `bead.closed`** | **Nudge dependents' assignees or routed targets when a blocker bead closes** |
+| `retry-work-nudges` | cooldown 1m | Send what the two orders above left on their waiting lists, without waiting for another event |
 | **`notify-on-human-gate-creation`** | **event `bead.created`** | **Mail + nudge the addressee when a human gate bead is created** |
 | **`renudge-stale-human-gates`** | **cooldown 5m** | **Re-mail + re-nudge the addressee of a human gate left open past a staleness threshold** |
 | **`notify-on-claims-stalled`** | **event `agent.claims_stalled`** | **Mail the escalation recipient when an agent's seats stop claiming their work (once per stall episode)** |
@@ -163,7 +164,7 @@ Entries older than the retention window are pruned on each run.
 
 ## Which work is announced, and to whom
 
-Both work nudges above follow `assets/scripts/work_nudge.sh`.
+Both work nudges above, and `retry-work-nudges`, follow `assets/scripts/work_nudge.sh`.
 
 **Paused and blocked beads are left alone.** A bead is announced only when
 `gc ready` lists it (so it is not deferred, not waiting on a future
@@ -186,24 +187,50 @@ what the orders send.
 
 **Only idle sessions are woken.** A session is skipped while it has been active
 recently or had a nudge delivered recently, and while it reports no activity
-time (which is what a session list read without the controller looks like). The
-controller's idle-claim nudge does not record a delivery time, so only the
-recent-activity test keeps these orders from waking a session it has just
-woken. A target with no active session is nudged directly. A run wakes each
-session at most once. A `gc session list` that fails sends nothing and declares
-it.
+time (which is what a session list read without the controller looks like). A
+target with no active session is nudged directly. A run wakes each session at
+most once. A `gc session list` that fails sends nothing and declares it.
+
+**One pacing per session, across senders.** The orders send with
+`gc session nudge --work`, and `gc` holds the notice, exiting non-zero, while
+the session was sent a work notice by any sender (these orders or the
+controller) within the last 3 minutes. The pair then waits.
+
+**A pool is told one member at a time.** A route to a pool is announced to its
+idle members, the longest unnudged first, only while `gc` holds fewer of them
+answering a work notice than there are free beads routed to the pool
+(`--pool-max-told`), plus one spare in the pair's first round. A member that
+does not claim leaves room for the next once its cooldown is over. The pair
+keeps who was told, by session id, and the bead each had claimed, and stays on
+the list: `retry-work-nudges` tells a told member again, after the others, only
+once it has claimed something else (`--unless-claim`), or once the bead it
+still held open when it was told is closed. The event orders tell only members
+not yet told. The pair is recorded as sent when no member is left to tell
+later. A run that sees the bead held or blocked forgets who was told,
+so it is announced again.
 
 **An unsent pair waits.** A pair that is paused, has no idle session, or could
 not be delivered is kept in `nudge-on-route-pending.json` or
 `cascade-nudge-on-blocker-close-pending.json`, beside the dedup state, and
 retested by every later run of its order, with or without a new event for the
-bead. Both orders are event triggered, so the retest happens when the order's
-event next fires. A pair already waiting stays while its bead's rig is
-suspended; the cascade order queues no new pair for a suspended rig. A pair
-leaves the list when it is sent, when its bead is closed, claimed or routed
-elsewhere, after the pending retention, or when the list outgrows its cap (the
-oldest go first). Dropping a pair that was never sent is logged and declared in
+bead, and by `retry-work-nudges`. A pair already waiting stays while its bead's
+rig is suspended; the cascade order queues no new pair for a suspended rig. A
+pair leaves the list when it is sent (a pool route: when its bead is claimed),
+when its bead is closed, claimed or routed elsewhere, after the pending
+retention, or when the list outgrows its cap (recorded pool pairs go first,
+then the oldest). Dropping a pair that was never sent is logged and declared in
 the run's outcome.
+
+**`retry-work-nudges` looks only at what is due.** Each pair keeps the time of
+its next check: when the cooldown it waits on ends, else 5 minutes away (1
+minute when `gc` held it for no visible reason). With no pair due the order
+exits after reading the two pending files, with no `gc` call and no write.
+Orders that read events retest every pair, and only bring a next check forward.
+A hold that is put and lifted
+between two looks is not seen, and a claim made without `gc hook --claim`
+leaves no record, so that session is not told of the same bead again. The three
+orders take one lock over the waiting lists (`work-nudge.lock`, a directory in
+the pack state dir).
 
 **A queued notice proves only itself.** When a nudge has to be queued, the
 order keeps the notice's id and asks `gc nudge status --notice <id> --json` what
@@ -219,8 +246,12 @@ became of it. Mail and other nudges delivered meanwhile say nothing about it.
 
 Each run reads the event log, `gc ready`, `gc session list` and `gc rig list`
 at most once each, plus at most `GC_WORK_NUDGE_STATUS_CHECKS` `gc bd show`
-reads to find waiting beads that have finished and one `gc nudge status` read for
-each waiting pair that has a queued notice. The cascade order also reads
+reads to find waiting beads that have finished, one for the bead a pool member
+had claimed when it was told or re-offered, and one `gc nudge status` read for
+each waiting pair that has a queued notice. A told pool member that is idle
+costs one `gc session nudge`, held by `gc`, each time `retry-work-nudges`
+retests its pair. The
+cascade order also reads
 the dependency list of each closed bead and of each new dependent. A delivered
 pair costs one `gc session nudge` per session it wakes.
 

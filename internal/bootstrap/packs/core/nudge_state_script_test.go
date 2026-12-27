@@ -39,6 +39,12 @@ const (
 
 // orderFake is a fake gc whose answers are files, so a test can change them
 // between two runs of a script over one state dir.
+//
+// Its session nudge reads two files per member: claim-<member>, the bead that
+// seat has claimed, and hold-<member>, why gc holds the notice. As gc does, it
+// holds a notice sent --unless-claim the bead the seat still has claimed. Each
+// nudge it delivers is appended to delivered. With old-gc present it rejects
+// the flags an earlier gc does not know.
 type orderFake struct {
 	t        *testing.T
 	dir      string
@@ -67,6 +73,31 @@ send() {
     echo x >> "$D/sends"
     [ "$(wc -l < "$D/sends")" -ne 2 ] || kill -9 "$PPID"
 }
+nudge() {
+    member="$3"
+    if [ -e "$D/old-gc" ]; then
+        case "$*" in *--pool-max-told*|*--unless-claim*) echo 'unknown flag' >&2; exit 1 ;; esac
+    fi
+    claim=""
+    [ ! -f "$D/claim-$member" ] || claim="$(cat "$D/claim-$member")"
+    held=""
+    [ ! -f "$D/hold-$member" ] || held="$(cat "$D/hold-$member")"
+    prev=""
+    for arg in "$@"; do
+        [ "$prev" != "--unless-claim" ] || [ "$arg" != "$claim" ] || held=told
+        prev="$arg"
+    done
+    if [ -n "$held" ]; then
+        printf '{"schema_version":"1","ok":false,"error":{"code":"work_notice_held","message":"held","exit_code":1},"work_notice":{"held":"%s"}}\n' "$held"
+        exit 1
+    fi
+    echo "$member" >> "$D/delivered"
+    if [ -n "$claim" ]; then
+        printf '{"schema_version":"1","ok":true,"work_claim":"%s"}\n' "$claim"
+    else
+        answer notice ''
+    fi
+}
 case "$1" in
 events) answer events '' ;;
 rig) answer rigs '{"rigs":[]}' ;;
@@ -80,7 +111,7 @@ ready)
 session)
     case "$2" in
     list) [ ! -e "$D/sessions.fail" ] || exit 1; answer sessions '{"sessions":[]}' ;;
-    nudge) send; answer notice '' ;;
+    nudge) send; nudge "$@" ;;
     esac ;;
 nudge) answer notice-status '{}' ;;
 mail) send ;;
@@ -126,6 +157,7 @@ func (f *orderFake) tryRun(script string, extraEnv ...string) (string, error) {
 		"GC_WORK_NUDGE_COOLDOWN":              {},
 		"GC_WORK_NUDGE_PENDING_MAX":           {},
 		"GC_WORK_NUDGE_STATUS_CHECKS":         {},
+		"GC_WORK_NUDGE_LOCK_WAIT":             {},
 		"GC_CASCADE_NUDGE_PENDING_RETENTION":  {},
 		"GC_NUDGE_ON_ROUTE_PENDING_RETENTION": {},
 		"SPAWN_STORM_THRESHOLD":               {},
@@ -503,12 +535,26 @@ func TestWorkNudgesPickIdlePoolMembers(t *testing.T) {
 			f := newOrderFake(t)
 			sc.arrange(f)
 			f.answer("ready", readyList("ga-dep"))
-			f.answer("sessions", `{"sessions":[`+busy+`,`+recent+`,`+idle+`]}`)
+			f.answer("sessions", `{"sessions":[`+busy+`,`+idle+`]}`)
 			f.run(sc.script)
 			f.wantNudges(1)
 			if got := f.calls("gc session nudge pool-idle "); len(got) != 1 {
 				t.Fatalf("the idle member must be the one nudged: %v", f.calls("gc session nudge "))
 			}
+			f.wantRecorded(sc.stateFile, sc.key, true)
+		})
+		t.Run(name+" member nudged a moment ago", func(t *testing.T) {
+			f := newOrderFake(t)
+			sc.arrange(f)
+			f.answer("ready", readyList("ga-dep"))
+			f.answer("sessions", `{"sessions":[`+recent+`,`+idle+`]}`)
+			f.run(sc.script)
+			f.wantDelivered("pool-idle")
+			f.notRecorded(sc.stateFile, sc.key)
+
+			f.answer("sessions", `{"sessions":[`+sessionRow("pool-recent", time.Hour, 4*time.Minute)+`,`+idle+`]}`)
+			f.run(sc.script)
+			f.wantDelivered("pool-idle", "pool-recent")
 			f.wantRecorded(sc.stateFile, sc.key, true)
 		})
 		t.Run(name+" no idle member", func(t *testing.T) {

@@ -77,6 +77,12 @@ mkdir -p "$PACK_STATE_DIR"
 # a single exact type and both bead.created and bead.updated are needed.
 EVENTS="$(gc events --since "$WINDOW" 2>/dev/null)" || exit 0
 
+# Another order may be sending from a waiting list: wait for it, since only
+# this run has these events. Past the wait it goes on without the lock, and gc
+# still limits the notices a session is sent.
+work_lock "$PACK_STATE_DIR/work-nudge.lock" "$WORK_NUDGE_LOCK_WAIT" ||
+    echo "nudge-on-route: the work nudge lock is still held; going on without it" >&2
+
 # Load dedup state (object mapping "<bead>|<routed_to>" -> ISO timestamp).
 load_state "$STATE_FILE"
 load_pending "$PENDING_PATH"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # work_nudge.sh — which beads a work nudge may announce, which sessions it may
-# wake, and the list of pairs still waiting to be sent. Sourced after
-# order_outcome.sh and state_lib.sh by the orders that nudge for work. Notices
+# wake, the list of pairs still waiting to be sent, and the lock over it.
+# Sourced after order_outcome.sh and state_lib.sh by the orders that nudge for
+# work and by retry-work-nudges, which sends what they left waiting. Notices
 # about human gates do not use it: a gate asks for the decision that would lift
 # a hold.
 #
@@ -15,6 +16,21 @@
 # GC_WORK_NUDGE_COOLDOWN. A session that reports no activity is not idle. A
 # target with no active session is nudged directly. Each session is woken at
 # most once per run.
+#
+# A route to a pool is announced to its members one at a time, the longest
+# unnudged idle one first, as long as gc holds no more of them answering a work
+# notice than there are free beads routed to the pool (--pool-max-told), plus
+# one spare in the pair's first round. A member nudged within the cooldown, or
+# woken by this run, or held by gc, is told later; a busy one is not waited
+# for. The pair keeps who was told, by session id, and the bead each had
+# claimed then, and stays on the list: retry-work-nudges tells a told member
+# again, after the others, only once it has claimed something else
+# (--unless-claim), or once the bead it still held open when it was told is
+# closed. The orders that read events tell only members not yet told. The pair
+# is recorded as sent when a run leaves no member to tell later. It leaves the list when its
+# bead is claimed, finished or routed elsewhere, or with the retention. What
+# was told is forgotten when a run sees the bead held or blocked, so it is
+# announced again.
 #
 # A session whose nudges are queued rather than typed answers with a work
 # notice (gc session nudge --work). Its pair is not sent yet: it waits in the
@@ -30,17 +46,36 @@
 #
 # A pair that cannot be sent yet waits in the order's pending file and is
 # retested by each later run of the order, whether or not the bead emits
-# another event. It leaves the list when it is sent, its bead is closed or
+# another event. It leaves the list when it is sent (a pool route: see above), its bead is closed or
 # claimed or routed elsewhere, it is older than the pending retention, or the
 # list holds more than GC_WORK_NUDGE_PENDING_MAX. At most
 # GC_WORK_NUDGE_STATUS_CHECKS waiting beads are read per run to find the
 # finished ones, least recently read first.
+#
+# Each pair keeps the time of its next check (due), which only the retry order
+# obeys: the end of the cooldown it waits on, else WORK_NUDGE_RECHECK. An order
+# that reads events retests every pair, and only brings a next check forward.
+#
+# The orders that send from the waiting lists hold one lock while they do
+# (work_lock), so two of them cannot send one pair.
 
 WORK_NUDGE_HOLD_LABELS="${GC_WORK_NUDGE_HOLD_LABELS:-hold:mayor,hold:external,awaiting-owner}"
 WORK_NUDGE_IDLE_AFTER="${GC_WORK_NUDGE_IDLE_AFTER:-90s}"
 WORK_NUDGE_COOLDOWN="${GC_WORK_NUDGE_COOLDOWN:-3m}"
 WORK_NUDGE_PENDING_MAX="${GC_WORK_NUDGE_PENDING_MAX:-100}"
 WORK_NUDGE_STATUS_CHECKS="${GC_WORK_NUDGE_STATUS_CHECKS:-10}"
+# Seconds an order that reads events waits for the lock, and the age past which
+# a lock is abandoned: longer than any of these orders may run.
+WORK_NUDGE_LOCK_WAIT="${GC_WORK_NUDGE_LOCK_WAIT:-240}"
+WORK_NUDGE_LOCK_STALE=360
+WORK_NUDGE_LOCK=""
+WORK_NUDGE_LOCK_OWNER=""
+# Seconds until the next check of a pair that waits on no known time, and of
+# one gc held for no visible reason.
+WORK_NUDGE_RECHECK=300
+WORK_NUDGE_RETRY=60
+# Set by retry-work-nudges, which alone tells a pool member again.
+WORK_NUDGE_REOFFER=""
 
 # jq: utc_epoch and work_hold, which gc also evaluates when it delivers a
 # queued work notice.
@@ -57,7 +92,7 @@ CLAIMABLE_READ=""
 # Why the claimable beads could not be read; empty while they have not failed.
 CLAIMABLE_ERROR=""
 # One row per active session, once read_sessions has succeeded:
-# idle|busy|unknown, name, template, alias, session_name, id ("-" when unset),
+# idle|cooling|busy|unknown, name, template, alias, session_name, id ("-" when unset),
 # and the epoch seconds of the last nudge delivered to it (0 when none).
 SESSIONS=""
 SESSIONS_READ=""
@@ -76,9 +111,86 @@ PAIR_REFUSED=" "
 RIGS_JSON=""
 RIGS_READ=""
 # Pairs waiting to be sent: key -> {bead, kind, target, message, since,
-# checked, warned, notices, unknown, refused}.
+# checked, due, warned, notices, unknown, refused, told, announced}.
 PENDING='{}'
 PENDING_FILE=""
+# The pool pair being sent: the members told, as "id<TAB>holding<TAB>claim"
+# lines (holding is 1 when the claimed bead was not closed), whether this run
+# told a member, and the "member:claim" holds gc answered in this run.
+PAIR_TOLD=""
+PAIR_SENT=""
+HELD_CLAIMS=" "
+SENT_CLAIM=""
+# The pair being sent: whether a member or target is left to tell later, and
+# whether one was woken by this run.
+PAIR_HELD=""
+PAIR_WOKEN=""
+
+# work_lock DIR WAIT takes the lock over the waiting lists: a directory, since
+# macOS has no flock, holding its owner's pid, start and a random number. A
+# lock whose owner is gone, or older than WORK_NUDGE_LOCK_STALE, is broken. It
+# fails when another run still holds it after WAIT seconds. The lock is
+# released when the script exits.
+work_lock() {
+    local dir="$1" deadline
+    deadline=$(( $(date +%s) + $2 ))
+    WORK_NUDGE_LOCK_OWNER="$$ $(date +%s) $RANDOM"
+    while :; do
+        if mkdir "$dir" 2>/dev/null; then
+            printf '%s\n' "$WORK_NUDGE_LOCK_OWNER" >"$dir/owner"
+            WORK_NUDGE_LOCK="$dir"
+            trap work_unlock EXIT
+            return 0
+        fi
+        ! work_lock_break "$dir" || continue
+        [ "$(date +%s)" -lt "$deadline" ] || return 1
+        sleep 1
+    done
+}
+
+work_unlock() {
+    [ -n "$WORK_NUDGE_LOCK" ] || return 0
+    [ "$(cat "$WORK_NUDGE_LOCK/owner" 2>/dev/null)" != "$WORK_NUDGE_LOCK_OWNER" ] || rm -rf "$WORK_NUDGE_LOCK"
+    WORK_NUDGE_LOCK=""
+}
+
+# work_lock_stale DIR succeeds when the lock DIR is abandoned.
+work_lock_stale() {
+    local pid="" since=""
+    if read -r pid since _ 2>/dev/null <"$1/owner"; then
+        case "$pid$since" in
+            ''|*[!0-9]*) ;;
+            *)
+                kill -0 "$pid" 2>/dev/null || return 0
+                [ $(( $(date +%s) - since )) -gt "$WORK_NUDGE_LOCK_STALE" ]
+                return
+                ;;
+        esac
+    fi
+    # No owner written: only the directory's own age says.
+    [ -n "$(find "$1" -maxdepth 0 -mmin +$(( WORK_NUDGE_LOCK_STALE / 60 )) 2>/dev/null)" ]
+}
+
+# work_lock_break DIR removes the abandoned lock DIR, and fails when it is not
+# abandoned or another run is breaking it.
+work_lock_break() {
+    local dir="$1" owner
+    work_lock_stale "$dir" || return 1
+    owner="$(cat "$dir/owner" 2>/dev/null)" || owner=""
+    if ! mkdir "$dir/breaking" 2>/dev/null; then
+        [ -z "$(find "$dir/breaking" -maxdepth 0 -mmin +$(( WORK_NUDGE_LOCK_STALE / 60 )) 2>/dev/null)" ] ||
+            rmdir "$dir/breaking" 2>/dev/null || true
+        return 1
+    fi
+    # Only the holder judged abandoned is removed, not one that took the lock
+    # since.
+    if [ "$(cat "$dir/owner" 2>/dev/null || true)" != "$owner" ]; then
+        rmdir "$dir/breaking" 2>/dev/null || true
+        return 1
+    fi
+    mv "$dir" "$dir.stale.$$" 2>/dev/null || return 1
+    rm -rf "$dir.stale.$$"
+}
 
 # Convert a simple Go-style duration (Ns/Nm/Nh) to whole seconds.
 duration_to_seconds() {
@@ -202,7 +314,8 @@ read_sessions() {
             | .last_nudge_delivered_at as $raw
             | (if $raw == null or $raw == "" then 0 else ($raw | utc_epoch) end) as $nudged
             | [(if $active == null or $nudged == null then "unknown"
-                elif (now - $active) >= $quiet and (now - $nudged) >= $cooldown then "idle"
+                elif (now - $nudged) < $cooldown then "cooling"
+                elif (now - $active) >= $quiet then "idle"
                 else "busy" end),
                ((.name // .id) | field), (.template | field), (.alias | field),
                (.session_name | field), (.id | field), ($nudged // 0)]
@@ -230,22 +343,31 @@ was_woken() {
     return 1
 }
 
-# send_nudge MEMBER [rig args...] TARGET MESSAGE sends one work nudge. It
-# succeeds when the nudge was delivered; 2 means gc queued a work notice, or
-# holds one already, which NOTICES records.
+# send_nudge MEMBER [rig args...] TARGET MESSAGE [flags...] sends one work
+# nudge. It succeeds when the nudge was delivered; 2 means gc queued a work
+# notice, or holds one already, which NOTICES records; 3 means gc held it
+# because MEMBER has claimed nothing since it was told (--unless-claim).
+# SENT_CLAIM is the bead the notified session had claimed.
 send_nudge() {
     local member="$1"
     shift
     local out notice at
+    local rc=0
     at="$(date -u +%s)"
     # exec: gc is the script's own child, as when its output is not read.
     out="$(exec gc session nudge "$@" --work --bead "$PAIR_BEAD" --since "$PAIR_SINCE" \
-        --hold-labels "$WORK_NUDGE_HOLD_LABELS" --json 2>/dev/null)" || return 1
+        --hold-labels "$WORK_NUDGE_HOLD_LABELS" --json 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        [ "$(printf '%s' "$out" | jq -r '.work_notice.held? // empty' 2>/dev/null)" != "told" ] || return 3
+        return 1
+    fi
+    SENT_CLAIM="$(printf '%s' "$out" | jq -r '.work_claim? // empty' 2>/dev/null)" || SENT_CLAIM=""
     notice="$(printf '%s' "$out" | jq -c "$WORK_NUDGE_JQ_LIB"'
-        .work_notice? // empty | {id, added, expires: ((.expires_at | utc_epoch) // 0)}' 2>/dev/null)" || notice=""
+        (.work_claim // "") as $claim
+        | .work_notice? // empty | {id, added, expires: ((.expires_at | utc_epoch) // 0), claim: $claim}' 2>/dev/null)" || notice=""
     [ -n "$notice" ] || return 0
     NOTICES="$(printf '%s' "$NOTICES" | jq -c --arg m "$member" --argjson at "$at" --argjson n "$notice" '
-        if $n.added then .[$m] = {id: $n.id, at: $at, expires: $n.expires}
+        if $n.added then .[$m] = {id: $n.id, at: $at, expires: $n.expires, claim: $n.claim}
         elif .[$m] != null and .[$m].id != $n.id then del(.[$m])
         else . end')"
     return 2
@@ -256,9 +378,11 @@ send_nudge() {
 #   sent     a notice announced the pair;
 #   unknown  one of NOTICES has no outcome yet and could still be delivered;
 #   send     otherwise: NOTICES keeps those still queued.
-# It sets SETTLED_UNKNOWN to the pair's new loss count and adds to
-# PAIR_REFUSED, printed as SETTLED_REFUSED, the members whose notice was
-# withdrawn because another seat holds the bead.
+# It sets SETTLED_UNKNOWN to the pair's new loss count, SETTLED_DELIVERED to
+# "member<TAB>session<TAB>holding<TAB>claim" lines for the members a notice
+# announced the pair to, SETTLED_WAITS to 1 while a notice
+# has no outcome, and adds to PAIR_REFUSED, printed as SETTLED_REFUSED, the
+# members whose notice was withdrawn because another seat holds the bead.
 settle_notices() {
     local unknown="$1" id report result
     local args=()
@@ -271,9 +395,10 @@ settle_notices() {
         --argjson unknown "$unknown" --argjson max "$WORK_NUDGE_UNKNOWN_MAX" '
         (($report.notices // []) | map({key: .id, value: .}) | from_entries) as $by
         | reduce ($notices | to_entries[]) as $e
-            ({keep: {}, sent: false, waits: false, lost: false, elsewhere: []};
+            ({keep: {}, delivered: [], waits: false, lost: false, elsewhere: []};
              ($by[$e.value.id] // {state: "unknown"}) as $s
-             | if $s.state == "delivered" or $s.reason == "work-already-announced" then .sent = true
+             | if $s.state == "delivered" or $s.reason == "work-already-announced" then
+                   .delivered += [[$e.key, ($e.value.session // $e.key), (if $e.value.holding then "true" else "false" end), ($e.value.claim // "")]]
                elif $s.state == "queued" then .keep[$e.key] = $e.value
                elif $s.state == "unknown" then
                    if $e.value.expires > now then .keep[$e.key] = $e.value | .waits = true
@@ -281,10 +406,12 @@ settle_notices() {
                elif $s.reason == "work-claimed-elsewhere" then .elsewhere += [$e.key]
                else . end)
         | .unknown = $unknown + (if .lost then 1 else 0 end)
-        | .settled = (if .sent or .unknown >= $max then "sent" elif .waits then "unknown" else "send" end)')"
+        | .settled = (if .delivered != [] or .unknown >= $max then "sent" elif .waits then "unknown" else "send" end)')"
     SETTLED="$(printf '%s' "$result" | jq -r '.settled')"
     SETTLED_UNKNOWN="$(printf '%s' "$result" | jq -r '.unknown')"
     SETTLED_REFUSED="$(printf '%s' "$result" | jq -r '.elsewhere[]')"
+    SETTLED_DELIVERED="$(printf '%s' "$result" | jq -r '.delivered[] | @tsv')"
+    SETTLED_WAITS="$(printf '%s' "$result" | jq -r 'if .waits then 1 else 0 end')"
     NOTICES="$(printf '%s' "$result" | jq -c '.keep')"
 }
 
@@ -296,38 +423,18 @@ is_refused() {
     return 1
 }
 
-# nudge_work_target route|assignee TARGET MESSAGE [rig args...] wakes what
-# TARGET names, and succeeds when a nudge was delivered. While NOTICES names a
-# listed member of a pool, only those members are asked again. A multi-session pool
-# routes to the pool BASE (NormalizePoolRouteTarget collapses slot -> base),
-# which is the members' `template`, not a session name, and `gc session nudge`
-# cannot target it: each idle member is nudged. Anything else is one session,
-# nudged when it is idle or has no active row (a nudge is what wakes an asleep
+# nudge_work_target route|assignee TARGET MESSAGE [rig args...] wakes the one
+# session TARGET names, and succeeds when a nudge was delivered. It is nudged
+# when idle, or when it has no active row (a nudge is what wakes an asleep
 # seat). Rig args apply to an assignee only: gc.routed_to is city-qualified and
-# may name a rig other than the bead's.
+# may name a rig other than the bead's. A route to a pool base with active
+# members goes to nudge_pool instead.
 nudge_work_target() {
     local kind="$1" target="$2" message="$3"
     shift 3
-    local rows="" state member noticed rc
-    local sent=1
+    local rows="" state member rc
     read_sessions || return 1
     if [ "$kind" = "route" ]; then
-        rows="$(session_rows template "$target")"
-        if [ -n "$rows" ]; then
-            noticed="$(printf '%s' "$NOTICES" | jq -r 'keys[]')"
-            grep -Fxq -f <(cut -f2 <<<"$rows") <<<"$noticed" || noticed=""
-            while IFS=$'\t' read -r state member; do
-                [ "$state" = "idle" ] || continue
-                ! was_woken "$member" || continue
-                ! is_refused "$member" || continue
-                [ -z "$noticed" ] || grep -Fxq -- "$member" <<<"$noticed" || continue
-                rc=0
-                send_nudge "$member" "$member" "$message" || rc=$?
-                [ "$rc" -eq 1 ] || WOKEN="$WOKEN$member "
-                [ "$rc" -ne 0 ] || sent=0
-            done <<<"$rows"
-            return "$sent"
-        fi
         rows="$(session_rows identity "$target")"
         set --
     else
@@ -338,21 +445,145 @@ nudge_work_target() {
     ! is_refused "$target" || return 1
     if [ -n "$rows" ]; then
         while IFS=$'\t' read -r state member; do
+            [ "$state" != "cooling" ] || PAIR_HELD=1
             [ "$state" = "idle" ] || return 1
-            ! was_woken "$member" || return 1
+            if was_woken "$member"; then
+                PAIR_HELD=1
+                PAIR_WOKEN=1
+                return 1
+            fi
         done <<<"$rows"
     fi
     # One attempt per target per run, delivered or not.
     WOKEN="$WOKEN$target "
     rc=0
     send_nudge "$target" "$@" "$target" "$message" || rc=$?
-    [ "$rc" -ne 1 ] || return 1
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+        [ -z "$rows" ] || PAIR_HELD=1
+        return 1
+    fi
     if [ -n "$rows" ]; then
         while IFS=$'\t' read -r state member; do
             WOKEN="$WOKEN$member "
         done <<<"$rows"
     fi
     return "$((rc == 0 ? 0 : 1))"
+}
+
+# told_entry ID prints "holding<TAB>claim" as recorded when the pool pair told
+# the session ID, and fails when it has not: a restarted or recycled seat is a
+# new session id, which was told nothing.
+told_entry() {
+    awk -F'\t' -v id="$1" '$1 == id { print $2 "\t" $3; found = 1; exit } END { exit !found }' <<<"$PAIR_TOLD"
+}
+
+# read_told KEY sets PAIR_TOLD to the sessions the pair KEY has told.
+read_told() {
+    PAIR_TOLD="$(printf '%s' "$PENDING" | jq -r --arg k "$1" \
+        '.[$k].told // {} | to_entries[]
+        | [.key, (if .value.holding then "1" else "0" end), (.value.claim // "")] | @tsv')"
+}
+
+# claim_closed ID succeeds when the bead ID, which a member had claimed, is
+# closed. A read that fails, or a bead in a suspended rig, proves nothing.
+claim_closed() {
+    local status
+    # A subshell: set_rig_args sets the caller's rig.
+    status="$(
+        set_rig_args "$1"
+        [ -z "$RIG_SUSPENDED" ] || exit 0
+        gc bd show "$1" ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} --json 2>/dev/null \
+            | jq -r 'if type == "array" then .[0] else . end | .status // ""' 2>/dev/null
+    )" || status=""
+    [ "$status" = "closed" ]
+}
+
+# pool_told KEY ID MEMBER HOLDING CLAIM records that the session ID knows of the
+# pair's work, and saves at once, so a run the order timeout kills does not tell
+# it again.
+pool_told() {
+    pending_edit --arg k "$1" --arg id "$2" --arg m "$3" --argjson h "$4" --arg c "$5" \
+        '.[$k].told[$id] = {name: $m, claim: $c, holding: $h}'
+    save_pending
+    read_told "$1"
+}
+
+# nudge_pool KEY TARGET MESSAGE, after read_sessions and read_claimable, tells
+# the idle members of the pool TARGET of the pair KEY: first those it has not
+# told, then, under WORK_NUDGE_REOFFER, those it has, which gc holds unless
+# they claimed something since or the bead they held then is closed. Each group goes longest unnudged first.
+# It sets PAIR_SENT when a notice was delivered and PAIR_HELD when a member not
+# yet told is to be told later.
+nudge_pool() {
+    local key="$1" target="$2" message="$3"
+    local candidates pass state member id claim known free max rc
+    local again entry holding released
+    free="$(awk -F'\t' -v t="$target" '$2 == "free" && $3 == t && $4 == "-" { n++ } END { print n + 0 }' <<<"$READY_ROWS")"
+    [ "$free" -gt 0 ] || free=1
+    max="$free"
+    [ -n "$PAIR_TOLD" ] || max=$((free + 1))
+    candidates="$(awk -F'\t' -v t="$target" '$3 == t { print $7 "\t" $2 "\t" $1 "\t" ($6 == "-" ? $2 : $6) }' <<<"$SESSIONS" |
+        LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2)"
+    for pass in new ${WORK_NUDGE_REOFFER:+told}; do
+        while IFS=$'\t' read -r _ member state id; do
+            [ -n "$member" ] || continue
+            known=new
+            ! entry="$(told_entry "$id")" || known=told
+            [ "$known" = "$pass" ] || continue
+            holding="${entry%%$'\t'*}"
+            claim="${entry#*$'\t'}"
+            ! is_refused "$member" || continue
+            if [ "$state" = "cooling" ] && [ "$known" = "new" ]; then
+                PAIR_HELD=1
+                continue
+            fi
+            [ "$state" = "idle" ] || continue
+            if was_woken "$member"; then
+                if [ "$known" = "new" ]; then
+                    PAIR_HELD=1
+                    PAIR_WOKEN=1
+                fi
+                continue
+            fi
+            again=()
+            released=""
+            if [ "$known" = "told" ]; then
+                if [ "$holding" = "1" ] && claim_closed "$claim"; then
+                    # It could not take the work while it held that bead.
+                    released=1
+                else
+                    case "$HELD_CLAIMS" in
+                        *" $member:$claim "*) continue ;;
+                    esac
+                    again=(--unless-claim "$claim")
+                fi
+            fi
+            rc=0
+            send_nudge "$member" "$member" "$message" --pool-max-told "$max" ${again[@]+"${again[@]}"} || rc=$?
+            case "$rc" in
+                0|2)
+                    WOKEN="$WOKEN$member "
+                    PAIR_WOKEN=1
+                    holding=false
+                    [ -z "$SENT_CLAIM" ] || claim_closed "$SENT_CLAIM" || holding=true
+                    if [ "$rc" -eq 0 ]; then
+                        PAIR_SENT=1
+                        pool_told "$key" "$id" "$member" "$holding" "$SENT_CLAIM"
+                    else
+                        # What it held when told, for when the notice lands.
+                        NOTICES="$(printf '%s' "$NOTICES" | jq -c --arg m "$member" --arg id "$id" --argjson h "$holding" '
+                            if .[$m] != null then .[$m] += {session: $id, holding: $h} else . end')"
+                    fi
+                    ;;
+                3) HELD_CLAIMS="$HELD_CLAIMS$member:$claim " ;;
+                *)
+                    if [ "$known" = "new" ] || [ -n "$released" ]; then
+                        PAIR_HELD=1
+                    fi
+                    ;;
+            esac
+        done <<<"$candidates"
+    done
 }
 
 # load_pending FILE sets PENDING to the waiting pairs FILE holds.
@@ -401,6 +632,85 @@ pending_drop() {
     pending_edit --arg k "$1" 'del(.[$k])'
 }
 
+# pending_due KEY EPOCH: the retry order leaves the pair KEY alone until EPOCH.
+# An order that reads events does not put off a check already set: it does not
+# tell members again, which may be what that check is for.
+pending_due() {
+    pending_edit --arg k "$1" --argjson at "$2" --arg reoffer "$WORK_NUDGE_REOFFER" \
+        'if has($k) then .[$k] |= (.due = (if $reoffer == "" and .due != null and .due < $at then .due else $at end)) else . end'
+}
+
+# cooling_ends template|identity TARGET prints the epoch second the first of the
+# target's cooling sessions stops cooling, or nothing when none is cooling.
+cooling_ends() {
+    awk -F'\t' -v mode="$1" -v t="$2" -v cooldown="$(duration_to_seconds "$WORK_NUDGE_COOLDOWN")" '
+        $1 == "cooling" && ((mode == "template" && $3 == t) ||
+            (mode == "identity" && ($2 == t || $4 == t || $5 == t || $6 == t))) {
+            end = int($7) + cooldown
+            if (!first || end < first) first = end
+        }
+        END { if (first) print first }' <<<"$SESSIONS"
+}
+
+# next_check KIND TARGET POOL prints when the retry order is to look again at
+# the pair just tried: when the cooldown it waits on ends, else a recheck away.
+next_check() {
+    local now ends woken mode=identity
+    now="$(date +%s)"
+    if [ -z "$PAIR_HELD" ]; then
+        # A queued notice is asked about after a cooldown.
+        if [ "$NOTICES" = "{}" ]; then
+            echo $((now + WORK_NUDGE_RECHECK))
+        else
+            echo $((now + $(duration_to_seconds "$WORK_NUDGE_COOLDOWN")))
+        fi
+        return 0
+    fi
+    [ -z "$3" ] || mode=template
+    ends="$(cooling_ends "$mode" "$2")"
+    [ -n "$ends" ] || [ "$1" != "assignee" ] || ends="$(cooling_ends template "$2")"
+    if [ -n "$PAIR_WOKEN" ]; then
+        woken=$((now + $(duration_to_seconds "$WORK_NUDGE_COOLDOWN")))
+        if [ -z "$ends" ] || [ "$woken" -lt "$ends" ]; then
+            ends="$woken"
+        fi
+    fi
+    echo "${ends:-$((now + WORK_NUDGE_RETRY))}"
+}
+
+# pending_forget_told, after read_claimable, drops what was told of a route
+# whose bead is not claimable, so it is announced again once it is.
+pending_forget_told() {
+    local bead claimable=""
+    while IFS= read -r bead; do
+        [ -n "$bead" ] || continue
+        ! is_claimable "$bead" || claimable="$claimable$bead"$'\n'
+    done <<<"$(printf '%s' "$PENDING" | jq -r '.[] | select(.kind == "route") | .bead')"
+    pending_edit --arg ids "$claimable" '($ids | split("\n")) as $claimable
+        | with_entries(if .value.kind == "route" and (.value.bead as $b | $claimable | index($b)) == null
+            then .value |= del(.told) else . end)'
+}
+
+# pending_record STATE_FILE KEY records a pair as sent and takes it off the
+# list, saving both.
+pending_record() {
+    state_mark "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    save_state "$1"
+    pending_drop "$2"
+    save_pending
+}
+
+# pending_was_told KEY: the pool pair KEY has told a member.
+pending_was_told() {
+    [ "$(printf '%s' "$PENDING" | jq -r --arg k "$1" '(.[$k].told // {}) != {}')" = "true" ]
+}
+
+# pending_announced KEY: the pool pair KEY is recorded as sent and stays listed
+# only to tell members again.
+pending_announced() {
+    [ "$(printf '%s' "$PENDING" | jq -r --arg k "$1" '.[$k].announced == true')" = "true" ]
+}
+
 # pending_lose KEY REASON gives up a pair that was never sent.
 pending_lose() {
     echo "work_nudge: dropped $1 unsent: $2" >&2
@@ -413,7 +723,11 @@ pending_lose() {
 # each send, so a run the order timeout kills does not repeat it.
 pending_process() {
     local state_file="$1" retention="$2"
-    local rows key bead kind target expired warned since unknown message saved before sent member
+    local rows key bead kind target expired warned since unknown message saved before sent member pool
+    local session holding claim
+    saved="$PENDING"
+    pending_forget_told
+    [ "$PENDING" = "$saved" ] || save_pending
     rows="$(printf '%s' "$PENDING" | jq -r --argjson keep "$retention" '
         to_entries | sort_by(.value.since, .key)[]
         | [.key, .value.bead, .value.kind, .value.target,
@@ -424,17 +738,27 @@ pending_process() {
     [ -n "$rows" ] || return 0
     load_rigs
     while IFS=$'\t' read -r key bead kind target expired warned since unknown message; do
-        if state_has "$key"; then
+        if state_has "$key" && ! pending_announced "$key"; then
             pending_drop "$key"
             continue
         fi
         if [ "$expired" = "1" ]; then
-            pending_lose "$key" "not sent within the pending retention"
+            if pending_announced "$key"; then
+                pending_drop "$key"
+            elif pending_was_told "$key"; then
+                pending_record "$state_file" "$key"
+            else
+                pending_lose "$key" "not sent within the pending retention"
+            fi
             continue
         fi
         set_rig_args "$bead"
-        [ -z "$RIG_SUSPENDED" ] || continue
+        if [ -n "$RIG_SUSPENDED" ]; then
+            pending_due "$key" $(($(date +%s) + WORK_NUDGE_RECHECK))
+            continue
+        fi
         if ! is_claimable "$bead"; then
+            pending_due "$key" $(($(date +%s) + WORK_NUDGE_RECHECK))
             if [ "$warned" = "0" ] && grep -Fxq -- "$bead" <<<"$BADHOLD"; then
                 echo "work_nudge: $key is held: hold.until of $bead is not a UTC timestamp" >&2
                 order_outcome_scope_skipped "$key" "held: hold.until of $bead is not a UTC timestamp"
@@ -456,7 +780,28 @@ pending_process() {
         # A refusal stands while the seat that holds the bead still does.
         PAIR_REFUSED=" $(printf '%s' "$PENDING" | jq -r --arg k "$key" --arg a "$PAIR_ASSIGNEE" \
             '[.[$k].refused // {} | to_entries[] | select(.value == $a) | .key] | join(" ")') "
+        read_told "$key"
+        PAIR_SENT=""
+        PAIR_HELD=""
+        PAIR_WOKEN=""
+        pool=""
+        if [ "$kind" = "route" ] && read_sessions &&
+            { [ -n "$(session_rows template "$target")" ] || [ -n "$PAIR_TOLD" ]; }; then
+            pool=1
+        fi
+        # A pool that was told of a bead someone now holds needs no more telling.
+        if [ "$kind" = "route" ] && [ "$NOTICES" = "{}" ] && [ "$PAIR_ASSIGNEE" != "-" ] &&
+            { pending_announced "$key" || pending_was_told "$key"; }; then
+            if pending_announced "$key"; then
+                pending_drop "$key"
+                save_pending
+            else
+                pending_record "$state_file" "$key"
+            fi
+            continue
+        fi
         SETTLED=send
+        SETTLED_DELIVERED=""
         if [ "$NOTICES" != "{}" ]; then
             settle_notices "$unknown"
             if [ "$SETTLED_UNKNOWN" != "$unknown" ]; then
@@ -471,9 +816,27 @@ pending_process() {
                 PAIR_REFUSED="$PAIR_REFUSED$member "
                 pending_edit --arg k "$key" --arg m "$member" --arg a "$PAIR_ASSIGNEE" '.[$k].refused[$m] = $a'
             done <<<"$SETTLED_REFUSED"
+            # A notice delivered to one pool member leaves the others to tell.
+            if [ -n "$pool" ] && [ -n "$SETTLED_DELIVERED" ]; then
+                while IFS=$'\t' read -r member session holding claim; do
+                    pool_told "$key" "$session" "$member" "$holding" "$claim"
+                done <<<"$SETTLED_DELIVERED"
+                if [ "$SETTLED_UNKNOWN" -lt "$WORK_NUDGE_UNKNOWN_MAX" ]; then
+                    SETTLED=send
+                    [ "$SETTLED_WAITS" = "0" ] || SETTLED=unknown
+                fi
+            fi
         fi
         sent=""
-        if [ "$SETTLED" = "sent" ]; then
+        if [ -n "$pool" ] && [ "$SETTLED" != "sent" ]; then
+            [ "$SETTLED" != "send" ] || nudge_pool "$key" "$target" "$message"
+            if [ "$SETTLED" = "send" ] && [ -z "$PAIR_HELD" ] && [ "$NOTICES" = "{}" ] &&
+                pending_was_told "$key" && ! pending_announced "$key"; then
+                state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                save_state "$state_file"
+                pending_edit --arg k "$key" '.[$k].announced = true'
+            fi
+        elif [ "$SETTLED" = "sent" ]; then
             sent=1
         elif [ "$SETTLED" = "send" ]; then
             if [ "$kind" = "assignee" ]; then
@@ -482,18 +845,17 @@ pending_process() {
                 ! nudge_work_target route "$target" "$message" || sent=1
             fi
         fi
+        [ -z "$PAIR_SENT" ] || NUDGED=$((NUDGED + 1))
         if [ -z "$sent" ]; then
             # Saved at once, so a run the order timeout kills still knows them.
             [ "$NOTICES" = "$before" ] ||
                 pending_edit --arg k "$key" --argjson n "$NOTICES" '.[$k].notices = $n'
+            pending_due "$key" "$(next_check "$kind" "$target" "$pool")"
             [ "$PENDING" = "$saved" ] || save_pending
             continue
         fi
-        state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        save_state "$state_file"
-        pending_drop "$key"
-        save_pending
-        NUDGED=$((NUDGED + 1))
+        [ -n "$pool" ] || NUDGED=$((NUDGED + 1))
+        pending_record "$state_file" "$key"
     done <<<"$rows"
     pending_drop_finished
     pending_cap
@@ -527,10 +889,19 @@ pending_drop_finished() {
 # pending_cap drops the oldest pairs beyond WORK_NUDGE_PENDING_MAX.
 pending_cap() {
     local keys key
+    # Pairs already recorded as sent go first.
     keys="$(printf '%s' "$PENDING" | jq -r --argjson max "$WORK_NUDGE_PENDING_MAX" \
-        'to_entries | sort_by(.value.since, .key) | .[0:([length - $max, 0] | max)][] | .key')"
+        'to_entries | sort_by((if .value.announced then 0 else 1 end), .value.since, .key)
+        | .[0:([length - $max, 0] | max)][] | .key')"
     [ -n "$keys" ] || return 0
     while IFS= read -r key; do
-        pending_lose "$key" "the waiting list is full ($WORK_NUDGE_PENDING_MAX)"
+        if pending_announced "$key"; then
+            pending_drop "$key"
+        elif pending_was_told "$key"; then
+            state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            pending_drop "$key"
+        else
+            pending_lose "$key" "the waiting list is full ($WORK_NUDGE_PENDING_MAX)"
+        fi
     done <<<"$keys"
 }

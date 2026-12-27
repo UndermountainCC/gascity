@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,6 +51,7 @@ import (
 const (
 	jointRouteOrder   = "nudge-on-route"
 	jointCascadeOrder = "cascade-nudge-on-blocker-close"
+	jointRetryOrder   = "retry-work-nudges"
 	jointBead         = "ga-dep"
 	jointBlocker      = "ga-blk"
 )
@@ -95,6 +97,9 @@ type jointNudgeCity struct {
 	answers    string // directory the stub gc answers from
 	eventLog   *events.Fake
 	dispatcher orderDispatcher
+	retryOrder orders.Order
+	routeOrder orders.Order
+	runOrder   func(ctx context.Context, command, dir string, env []string) ([]byte, error)
 	now        time.Time // dispatcher clock
 	fired      int       // order script runs
 	replayed   int       // script nudges replayed through gc session nudge
@@ -103,7 +108,8 @@ type jointNudgeCity struct {
 
 // newJointNudgeCity builds a file-store city with one pool agent "worker" on a
 // fake runtime, shared by the controller tick, the gc commands and the API
-// server, plus a dispatcher holding the core pack's two work-nudge orders.
+// server, plus a dispatcher holding the core pack's two event work-nudge
+// orders. The third, retry-work-nudges, runs only when a test calls retry.
 func newJointNudgeCity(t *testing.T, route, provider string) *jointNudgeCity {
 	t.Helper()
 	packDir, err := filepath.Abs("../../internal/bootstrap/packs/core")
@@ -179,12 +185,18 @@ max_active_sessions = 5
 	}
 	var nudgeOrders []orders.Order
 	for _, o := range all {
-		if o.Name == jointRouteOrder || o.Name == jointCascadeOrder {
+		switch o.Name {
+		case jointRouteOrder:
+			j.routeOrder = o
 			nudgeOrders = append(nudgeOrders, o)
+		case jointCascadeOrder:
+			nudgeOrders = append(nudgeOrders, o)
+		case jointRetryOrder:
+			j.retryOrder = o
 		}
 	}
 	if len(nudgeOrders) != 2 {
-		t.Fatalf("found %d work-nudge orders in the core pack, want 2", len(nudgeOrders))
+		t.Fatalf("found %d event work-nudge orders in the core pack, want 2", len(nudgeOrders))
 	}
 	// The child environment is built from nothing but what the dispatcher
 	// hands the order, so the real gc and bd are out of reach.
@@ -221,6 +233,7 @@ max_active_sessions = 5
 		}
 		return out, err
 	}
+	j.runOrder = run
 	j.dispatcher = buildOrderDispatcherFromListExec(nudgeOrders, beads.NewMemStore(), j.eventLog, run, events.Discard)
 	startEventOrdersAtTheHead(t, j.dispatcher)
 	t.Cleanup(func() {
@@ -366,12 +379,33 @@ func (j *jointNudgeCity) fireListed(doc string, ev events.Event) {
 
 func (j *jointNudgeCity) dispatch() {
 	j.t.Helper()
+	j.dispatchOn(j.dispatcher)
+}
+
+// retry runs retry-work-nudges once, on a session list taken now. Its
+// dispatcher is new each time, so the order's cooldown is always due. A pack
+// without the order sends nothing here, so its tests fail on what was typed.
+func (j *jointNudgeCity) retry() {
+	j.t.Helper()
+	if j.retryOrder.Name == "" {
+		return
+	}
+	j.answer("sessions", j.sessionList())
+	before := j.fired
+	j.dispatchOn(buildOrderDispatcherFromListExec([]orders.Order{j.retryOrder}, beads.NewMemStore(), j.eventLog, j.runOrder, events.Discard))
+	if j.fired != before+1 {
+		j.t.Fatalf("%s ran %d times, want once", jointRetryOrder, j.fired-before)
+	}
+}
+
+func (j *jointNudgeCity) dispatchOn(d orderDispatcher) {
+	j.t.Helper()
 	j.now = j.now.Add(10 * time.Second)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		j.dispatcher.dispatch(context.Background(), j.cityPath, j.now)
-		j.dispatcher.drain(context.Background())
+		d.dispatch(context.Background(), j.cityPath, j.now)
+		d.drain(context.Background())
 	}()
 	for {
 		select {
@@ -404,7 +438,8 @@ func (j *jointNudgeCity) serveNudge() {
 	var stdout, stderr bytes.Buffer
 	clearBuiltinImportWarningCache()
 	code := run(args, &stdout, &stderr)
-	if code != 0 {
+	// A held work notice is an answer the scripts act on, not a failure.
+	if code != 0 && (code != 1 || !strings.Contains(stdout.String(), `"work_notice_held"`)) {
 		j.t.Errorf("gc %q = %d\n%s", args, code, stderr.String())
 	}
 	j.answer("reply.rc", strconv.Itoa(code))
@@ -546,6 +581,17 @@ func (j *jointNudgeCity) replay() string {
 	return out.String()
 }
 
+// lastScriptArgs are the arguments of the last `gc session nudge` a script ran.
+func (j *jointNudgeCity) lastScriptArgs() []string {
+	j.t.Helper()
+	data, err := os.ReadFile(filepath.Join(j.answers, "argv"))
+	if err != nil {
+		j.t.Fatal(err)
+	}
+	calls := strings.Split(strings.TrimSuffix(string(data), "\x1d"), "\x1d")
+	return strings.Split(strings.TrimSuffix(calls[len(calls)-1], "\x1e"), "\x1e")
+}
+
 // typed is the nudges the runtime has received for seat.
 func (j *jointNudgeCity) typed(seat beads.Bead) int {
 	n := 0
@@ -573,8 +619,12 @@ func (j *jointNudgeCity) wantPending(file, key string, want bool) {
 			j.t.Fatalf("%s: %v\n%s", file, err, data)
 		}
 	}
-	if _, got := pending[key]; got != want {
-		j.t.Fatalf("%s (%q) holds %q = %v, want %v: %v", file, paths, key, got, want, pending)
+	// A pool route recorded as sent stays listed, so that its members can be
+	// told again: it no longer waits to be sent.
+	pair, got := pending[key].(map[string]any)
+	got = got && pair["announced"] != true
+	if got != want {
+		j.t.Fatalf("%s (%q) has %q waiting = %v, want %v: %v", file, paths, key, got, want, pending)
 	}
 }
 
@@ -1027,9 +1077,9 @@ func (j *jointNudgeCity) hideQueue() func() {
 	}
 }
 
-// elapse also ages the notices the pending files hold. The scripts stamp them
-// with the wall clock, so moving only the delivery stamps would read as a
-// delivery older than its notice.
+// elapse also ages the notices and the next checks the pending files hold. The
+// scripts stamp them with the wall clock, so moving only the delivery stamps
+// would read as a delivery older than its notice.
 func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
 	j.t.Helper()
 	j.unnamedDemandCity.elapse(d, seats...)
@@ -1048,6 +1098,9 @@ func (j *jointNudgeCity) elapse(d time.Duration, seats ...beads.Bead) {
 		}
 		for _, pair := range pending {
 			pair["since"] = pair["since"].(float64) - d.Seconds()
+			if due, ok := pair["due"].(float64); ok {
+				pair["due"] = due - d.Seconds()
+			}
 			notices, _ := pair["notices"].(map[string]any)
 			for _, raw := range notices {
 				notice := raw.(map[string]any)
@@ -1325,22 +1378,37 @@ func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
 // jointTick is the controller's tick on a jointClock.
 const jointTick = 30 * time.Second
 
+// jointStampKeys are the session times a jointClock holds to its own time.
+var jointStampKeys = []string{"unnamed_demand_nudge_at", "last_nudge_delivered_at", "last_work_nudge_delivered_at", "work_nudge_reserved_at"}
+
+// jointStamp is a session time as a jointClock last saw or wrote it, and the
+// clock time it was written at.
+type jointStamp struct {
+	value string
+	at    time.Duration
+}
+
 // jointClock runs a joint city whose pool holds idle seats on a simulated
 // clock, which advances by moving every persisted pacing time into the past,
-// and records who was told when.
+// and records who was told when. The controller ticks every jointTick and
+// retry-work-nudges runs after it every minute. The scripts' gc commands run
+// while the scripts wait, so they read gc's real answers.
 type jointClock struct {
-	j     *jointNudgeCity
-	seats []beads.Bead
-	at    time.Duration
-	seen  []int
-	log   []string // "m:ss <seat letter>"
+	j      *jointNudgeCity
+	seats  []beads.Bead
+	at     time.Duration
+	seen   []int
+	log    []string // "m:ss <seat letter>"
+	stamps map[string]jointStamp
 }
 
 func newJointClock(t *testing.T, seats int) *jointClock {
 	t.Helper()
 	j := newJointNudgeCity(t, "local", "claude")
+	j.live = true
+	j.answer("live", "")
 	j.cfg.Agents[jointWorkerIndex(t, j.cfg)].MinActiveSessions = intPtr(seats)
-	c := &jointClock{j: j, seen: make([]int, seats)}
+	c := &jointClock{j: j, seen: make([]int, seats), stamps: map[string]jointStamp{}}
 	for slot := 1; slot <= seats; slot++ {
 		seat := j.addSeat(slot, nil)
 		j.sp.WaitForIdleErrors[seat.Metadata["session_name"]] = nil
@@ -1348,19 +1416,61 @@ func newJointClock(t *testing.T, seats int) *jointClock {
 		c.seats = append(c.seats, seat)
 	}
 	j.settle(c.seats...)
+	c.note(-2 * idleClaimNudgeGrace)
 	return c
 }
 
-func (c *jointClock) record() []int {
-	var told []int
+// note dates at clock time at every session time written since the last note.
+func (c *jointClock) note(at time.Duration) {
+	c.j.t.Helper()
+	for _, seat := range c.seats {
+		meta := c.j.seat(seat).Metadata
+		for _, key := range jointStampKeys {
+			id := seat.ID + " " + key
+			switch value := meta[key]; {
+			case value == "":
+				delete(c.stamps, id)
+			case value != c.stamps[id].value:
+				c.stamps[id] = jointStamp{value: value, at: at}
+			}
+		}
+	}
+}
+
+// restate writes every session time anew, as old as it is on the clock. The
+// real time the steps take would otherwise age them too, and times of one clock
+// instant would order by chance.
+func (c *jointClock) restate() {
+	c.j.t.Helper()
+	now := time.Now()
+	for _, seat := range c.seats {
+		for _, key := range jointStampKeys {
+			id := seat.ID + " " + key
+			stamp, ok := c.stamps[id]
+			if !ok {
+				continue
+			}
+			stamp.value = now.Add(stamp.at - c.at).UTC().Format(time.RFC3339)
+			if err := c.j.store.SetMetadata(seat.ID, key, stamp.value); err != nil {
+				c.j.t.Fatal(err)
+			}
+			c.stamps[id] = stamp
+		}
+	}
+}
+
+// step runs do at the present clock time and records who it told.
+func (c *jointClock) step(do func()) {
+	c.j.t.Helper()
+	c.restate()
+	do()
+	c.note(c.at)
 	for i, seat := range c.seats {
 		for ; c.seen[i] < c.j.typed(seat); c.seen[i]++ {
-			told = append(told, i)
 			seconds := int(c.at / time.Second)
 			c.log = append(c.log, fmt.Sprintf("%d:%02d %c", seconds/60, seconds%60, 'A'+i))
 		}
 	}
-	return told
 }
 
 func (c *jointClock) advance(to time.Duration) {
@@ -1369,22 +1479,29 @@ func (c *jointClock) advance(to time.Duration) {
 }
 
 func (c *jointClock) tick() {
-	c.j.tick()
-	c.record()
+	c.j.t.Helper()
+	c.step(c.j.tick)
 }
 
-// run ticks the controller every jointTick after the present up to until.
+func (c *jointClock) retry() {
+	c.j.t.Helper()
+	c.step(c.j.retry)
+}
+
+// run ticks the controller every jointTick after the present up to until, and
+// retries the waiting pairs after each tick that falls on a minute.
 func (c *jointClock) run(until time.Duration) {
+	c.j.t.Helper()
 	for next := (c.at/jointTick + 1) * jointTick; next <= until; next += jointTick {
 		c.advance(next)
 		c.tick()
+		if next%time.Minute == 0 {
+			c.retry()
+		}
 	}
 }
 
-// order routes tasks ready beads to the pool in one firing of nudge-on-route
-// and delivers what the script asks for. The seats one run tells share one
-// stamp: the run falls within a second or two, and whole-second stamps would
-// otherwise order them by chance.
+// order routes tasks ready beads to the pool in one firing of nudge-on-route.
 func (c *jointClock) order(tasks int) {
 	c.j.t.Helper()
 	var ready []beads.Bead
@@ -1399,20 +1516,29 @@ func (c *jointClock) order(tasks int) {
 		c.j.t.Fatal(err)
 	}
 	c.j.answer("ready", string(rows))
-	c.j.fire(c.seats[0], evs...)
-	c.j.replay()
-	told := c.record()
-	for _, key := range []string{"last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
-		var first string
-		for _, i := range told {
-			if first == "" {
-				first = c.j.seat(c.seats[i]).Metadata[key]
-			}
-			if err := c.j.store.SetMetadata(c.seats[i].ID, key, first); err != nil {
-				c.j.t.Fatal(err)
-			}
-		}
-	}
+	c.step(func() { c.j.fire(c.seats[0], evs...) })
+}
+
+// controllerFirst is a controller tick, then nudge-on-route firing 8s and 12s
+// into the clock for tasks ready beads.
+func (c *jointClock) controllerFirst(tasks int) {
+	c.j.t.Helper()
+	c.tick()
+	c.advance(8 * time.Second)
+	c.order(tasks)
+	c.advance(12 * time.Second)
+	c.order(tasks)
+}
+
+// orderFirst is nudge-on-route firing for tasks ready beads, a controller tick
+// 8s later, and the order firing again 12s into the clock.
+func (c *jointClock) orderFirst(tasks int) {
+	c.j.t.Helper()
+	c.order(tasks)
+	c.advance(8 * time.Second)
+	c.tick()
+	c.advance(12 * time.Second)
+	c.order(tasks)
 }
 
 func (c *jointClock) want(want ...string) {
@@ -1422,85 +1548,162 @@ func (c *jointClock) want(want ...string) {
 	}
 }
 
-// Three idle seats, one task nobody takes, told by the controller and 8s later
-// by nudge-on-route: each seat gets three notices in its run, the order's
-// counted, never two within the backoff, and then one per re-arm.
+// Three idle seats, one task nobody takes, told by the controller and then by
+// nudge-on-route. No seat gets two notices within the backoff. The controller
+// gives each seat its three attempts, the order's counted; the retry order then
+// gives A and C, which the pair had not told itself, its one first notice; after
+// that one seat per re-arm.
 func TestJointNudge_OneTaskThreeSeatsControllerFirst(t *testing.T) {
 	c := newJointClock(t, 3)
-	c.tick()
-	c.advance(8 * time.Second)
-	c.order(1)
-	c.run(43 * time.Minute)
-	c.want("0:00 A", "0:08 B", "0:08 C", "3:30 A", "6:30 B", "9:30 C", "12:30 A", "15:30 B", "18:30 C", "42:30 A")
+	c.controllerFirst(1)
+	c.run(50 * time.Minute)
+	c.want("0:00 A", "0:08 B", "3:30 C", "6:30 A", "9:30 B", "12:30 C", "15:30 A", "18:30 B", "21:30 C",
+		"25:00 A", "28:00 C", "48:30 B")
 }
 
 // The same, claimed 5m04s after the first notice: the claim stops everything.
 func TestJointNudge_ClaimStopsEveryNotice(t *testing.T) {
 	c := newJointClock(t, 3)
-	c.tick()
-	c.advance(8 * time.Second)
-	c.order(1)
+	c.controllerFirst(1)
 	c.run(5 * time.Minute)
 	c.advance(5*time.Minute + 4*time.Second)
 	c.j.claim(c.seats[0])
 	c.j.setCount(0)
+	c.j.answer("ready", "[]")
+	c.j.answer("show-ga-task0", `[{"id":"ga-task0","status":"in_progress"}]`)
 	c.run(43 * time.Minute)
-	c.want("0:00 A", "0:08 B", "0:08 C", "3:30 A")
+	c.want("0:00 A", "0:08 B", "3:30 C")
 }
 
-// The order first: the three seats it tells answer the one task for the
-// backoff, then the controller reminds one seat at a time.
+// The order first: it tells one seat for the task and one spare, both of which
+// answer the demand for the backoff; then one seat at a time.
 func TestJointNudge_OneTaskThreeSeatsOrderFirst(t *testing.T) {
 	c := newJointClock(t, 3)
-	c.order(1)
-	c.tick()
+	c.orderFirst(1)
+	c.run(50 * time.Minute)
+	c.want("0:00 A", "0:00 B", "3:00 C", "6:00 A", "9:00 B", "12:00 C", "15:00 A", "18:00 B", "21:00 C",
+		"24:00 C", "45:00 A", "48:00 B")
+}
+
+// With no controller reminder the orders tell each seat once, and no more.
+func TestJointNudge_NoControllerReminderTellsEachSeatOnce(t *testing.T) {
+	c := newJointClock(t, 3)
+	c.j.setCount(0)
+	c.orderFirst(1)
 	c.run(40 * time.Minute)
-	c.want("0:00 A", "0:00 B", "0:00 C", "3:00 A", "6:00 B", "9:00 C", "12:00 A", "15:00 B", "18:00 C")
+	c.want("0:00 A", "0:00 B", "3:00 C")
 }
 
 func TestJointNudge_OneTaskOneSeat(t *testing.T) {
-	for name, start := range map[string]func(*jointClock){
-		"controller first": func(c *jointClock) {
-			c.tick()
-			c.advance(8 * time.Second)
-			c.order(1)
-		},
-		"order first": func(c *jointClock) {
-			c.order(1)
-			c.tick()
-		},
-	} {
+	cases := map[string]struct {
+		start func(*jointClock, int)
+		want  []string
+	}{
+		"controller first": {(*jointClock).controllerFirst, []string{"0:00 A", "3:00 A", "6:00 A", "9:00 A", "39:00 A"}},
+		"order first":      {(*jointClock).orderFirst, []string{"0:00 A", "3:00 A", "6:00 A", "36:00 A"}},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			c := newJointClock(t, 1)
-			start(c)
+			tc.start(c, 1)
 			c.run(40 * time.Minute)
-			c.want("0:00 A", "3:00 A", "6:00 A", "36:00 A")
+			c.want(tc.want...)
 		})
 	}
 }
 
 // Three tasks for three seats are all announced at once, whichever path is
-// first.
+// first; an unclaimed task's seats stay at least the backoff apart.
 func TestJointNudge_ThreeTasksThreeSeats(t *testing.T) {
-	for name, start := range map[string]func(*jointClock){
-		"controller first": func(c *jointClock) {
-			c.tick()
-			c.advance(8 * time.Second)
-			c.order(3)
-		},
-		"order first": func(c *jointClock) {
-			c.order(3)
-			c.tick()
-		},
-	} {
+	round := func(times ...string) []string {
+		var out []string
+		for _, at := range times {
+			out = append(out, at+" A", at+" B", at+" C")
+		}
+		return out
+	}
+	cases := map[string]struct {
+		start func(*jointClock, int)
+		want  []string
+	}{
+		"controller first": {(*jointClock).controllerFirst, round("0:00", "3:00", "6:00", "9:00", "12:00", "15:00")},
+		"order first":      {(*jointClock).orderFirst, round("0:00", "3:00", "6:00", "9:00", "12:00", "42:00")},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			c := newJointClock(t, 3)
 			c.j.setCount(3)
-			start(c)
-			c.run(40 * time.Minute)
-			c.want("0:00 A", "0:00 B", "0:00 C", "3:00 A", "3:00 B", "3:00 C", "6:00 A", "6:00 B", "6:00 C", "36:00 A", "36:00 B", "36:00 C")
+			tc.start(c, 3)
+			c.run(43 * time.Minute)
+			c.want(tc.want...)
 		})
 	}
+}
+
+// A second task counted while every seat's notice is fresh is announced by the
+// controller once the backoff is over, not at the re-arm.
+func TestJointNudge_NewTaskBehindFreshNoticeIsAnnouncedByTheController(t *testing.T) {
+	c := newJointClock(t, 1)
+	c.tick()
+	c.run(7 * time.Minute)
+	c.j.setCount(2)
+	c.run(10 * time.Minute)
+	c.want("0:00 A", "3:00 A", "6:00 A", "9:00 A")
+}
+
+// A task routed while the only seat's notice is fresh is announced once the
+// backoff is over, although no further event fires nudge-on-route.
+func TestJointNudge_NewTaskBehindFreshNoticeIsAnnouncedByTheRouteOrder(t *testing.T) {
+	c := newJointClock(t, 1)
+	c.j.setCount(0)
+	c.order(1)
+	c.advance(time.Minute)
+	c.order(2)
+	pending := jointRouteOrder + "-pending.json"
+	c.run(2 * time.Minute)
+	c.j.wantPending(pending, "ga-task1|worker", true)
+	c.run(3 * time.Minute)
+	c.j.wantPending(pending, "ga-task1|worker", false)
+	if args := c.j.lastScriptArgs(); !slices.Contains(args, "ga-task1") {
+		t.Fatalf("the notice at 3:00 is %q, want the one for ga-task1", args)
+	}
+	c.run(10 * time.Minute)
+	c.want("0:00 A", "3:00 A")
+}
+
+// A bead whose blocker closes while the only seat's notice is fresh is announced
+// once the backoff is over, although no further event fires the cascade order.
+func TestJointNudge_NewTaskBehindFreshNoticeIsAnnouncedByTheCascadeOrder(t *testing.T) {
+	for _, name := range []string{"cascade routed", "cascade assigned"} {
+		t.Run(name, func(t *testing.T) {
+			c := newJointClock(t, 1)
+			c.j.setCount(0)
+			c.order(1)
+			c.advance(time.Minute)
+			a := jointAnnouncements(t)[name]
+			c.step(func() { c.j.fire(c.seats[0], a.announce(c.j, c.seats[0])) })
+			c.j.wantPending(a.pending, a.pair, true)
+			c.run(3 * time.Minute)
+			c.j.wantPending(a.pending, a.pair, false)
+			c.run(10 * time.Minute)
+			c.want("0:00 A", "3:00 A")
+		})
+	}
+}
+
+// A seat keeps the claim stamp of a bead it has closed. Told while the stamp
+// named an already closed bead, it is not told again for it: the retries over
+// 40 minutes add nothing.
+func TestJointNudge_StaleClosedClaimDoesNotRepeatTheNotice(t *testing.T) {
+	c := newJointClock(t, 1)
+	c.j.setCount(0)
+	if err := c.j.store.SetMetadata(c.seats[0].ID, beadmeta.CurrentClaimBeadIDMetadataKey, "ga-old"); err != nil {
+		t.Fatal(err)
+	}
+	c.j.answer("show-ga-old", `[{"id":"ga-old","status":"closed"}]`)
+	c.order(1)
+	c.run(40 * time.Minute)
+	c.want("0:00 A")
 }
 
 // A queued --work line that is not a work notice (a claude session queues
@@ -1593,6 +1796,122 @@ func TestJointNudge_HeldWorkIsAnnouncedAfterANoticeForOtherWork(t *testing.T) {
 			deliver()
 			if n := j.typed(seat); n != 2 {
 				t.Fatalf("typed %d, want the freed work announced too", n)
+			}
+		})
+	}
+}
+
+// useBaseRouteScripts makes nudge-on-route run the scripts of testdata, which
+// send work notices without the pool limits and read a held one as a failed
+// send: a city whose pack is older than its gc.
+func (j *jointNudgeCity) useBaseRouteScripts() {
+	j.t.Helper()
+	dir := j.t.TempDir()
+	paths, err := filepath.Glob(filepath.Join("testdata", "work-nudge-cb7526c4e", "*.txt"))
+	if err != nil || len(paths) == 0 {
+		j.t.Fatalf("base scripts: %q %v", paths, err)
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			j.t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, strings.TrimSuffix(filepath.Base(path), ".txt")), data, 0o755); err != nil {
+			j.t.Fatal(err)
+		}
+	}
+	order := j.routeOrder
+	order.Exec = "'" + filepath.Join(dir, "nudge-on-route.sh") + "'"
+	j.dispatcher = buildOrderDispatcherFromListExec([]orders.Order{order}, beads.NewMemStore(), j.eventLog, j.runOrder, events.Discard)
+	startEventOrdersAtTheHead(j.t, j.dispatcher)
+}
+
+// A script older than gc keeps the pair of a held notice and sends it at its
+// next firing once the seat is past the backoff.
+func TestJointNudge_BaseScriptsKeepAHeldPair(t *testing.T) {
+	j := newJointNudgeCity(t, "local", "claude")
+	j.live = true
+	j.answer("live", "")
+	seat := j.seatWithActivity(time.Hour)
+	j.useBaseRouteScripts()
+	a := jointAnnouncements(t)["route"]
+
+	// Another sender has just reserved a work notice for the seat.
+	if err := j.store.SetMetadata(seat.ID, "work_nudge_reserved_at", time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	j.fire(seat, a.announce(j, seat))
+	j.wantScriptNudges(1, seat)
+	if n := j.typed(seat); n != 0 {
+		t.Fatalf("typed %d times behind another sender's reservation, want 0", n)
+	}
+	j.wantPending(a.pending, a.pair, true)
+
+	j.elapse(idleClaimNudgeBackoff+5*time.Second, seat)
+	j.fire(seat, a.otherBead(t))
+	j.wantScriptNudges(2, seat)
+	if n := j.typed(seat); n != 1 {
+		t.Fatalf("typed %d times after the backoff, want 1", n)
+	}
+	j.wantPending(a.pending, a.pair, false)
+}
+
+// retry-work-nudges is one more clock order in the per-tick dispatch budget.
+// Under the default budget the three work-nudge orders all run in one pass; with
+// the budget spent the rotation moves an event order to the next pass, and no
+// further.
+func TestJointNudge_RetryOrderInTheDispatchBudget(t *testing.T) {
+	names := []string{jointCascadeOrder, jointRouteOrder, jointRetryOrder}
+	cases := map[string]struct {
+		budget        int
+		first, second []string
+	}{
+		"default budget": {budget: config.DefaultMaxOrderDispatchesPerTick, first: names},
+		"budget of two, rotation at the retry order": {
+			budget: 2, first: []string{jointCascadeOrder, jointRetryOrder}, second: []string{jointRouteOrder},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			j := newJointNudgeCity(t, "local", "claude")
+			if j.retryOrder.Name == "" {
+				t.Fatalf("no %s order in the core pack", jointRetryOrder)
+			}
+			var mu sync.Mutex
+			var ran []string
+			record := func(_ context.Context, command, _ string, _ []string) ([]byte, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, name := range names {
+					if strings.Contains(command, "/"+name+".sh") {
+						ran = append(ran, name)
+					}
+				}
+				return nil, nil
+			}
+			aa := append(slices.Clone(j.dispatcher.(*memoryOrderDispatcher).aa), j.retryOrder)
+			slices.SortFunc(aa, func(a, b orders.Order) int { return slices.Index(names, a.Name) - slices.Index(names, b.Name) })
+			d := buildOrderDispatcherFromListExec(aa, beads.NewMemStore(), j.eventLog, record, events.Discard)
+			m := d.(*memoryOrderDispatcher)
+			t.Cleanup(func() { m.dispatchCancel() })
+			// Only the event orders look at the head: the retry order has not
+			// run, so it is due in the first pass.
+			m.aa = aa[:2]
+			startEventOrdersAtTheHead(t, d)
+			m.aa = aa
+			m.maxDispatchesPerTick = tc.budget
+			m.nextDispatchStart = len(aa) - 1 // the retry order
+			j.eventLog.Record(jointBeadEvent(t, events.BeadUpdated, beads.Bead{ID: "ga-routed", Status: "open"}))
+			j.eventLog.Record(jointBeadEvent(t, events.BeadClosed, beads.Bead{ID: jointBlocker, Status: "closed"}))
+
+			for pass, want := range [][]string{tc.first, tc.second} {
+				ran = nil
+				j.dispatchOn(d)
+				slices.Sort(ran)
+				want = slices.Sorted(slices.Values(want))
+				if !slices.Equal(ran, want) {
+					t.Fatalf("pass %d ran %q, want %q", pass+1, ran, want)
+				}
 			}
 		})
 	}
