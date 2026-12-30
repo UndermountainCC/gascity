@@ -111,11 +111,28 @@ still_held() {
 }
 
 # Pull recent bead.closed events. Best-effort: a read failure must not
-# crash the controller's order loop.
-EVENTS="$(gc events --type bead.closed --since "$LOOKBACK" 2>/dev/null)" || exit 0
+# crash the controller's order loop. The unfinished file has it read again.
+unfinished_begin "$PACK_STATE_DIR/cascade-nudge-on-blocker-close-unfinished" \
+    "$(duration_to_seconds "$PENDING_RETENTION")"
+# No wider than RETENTION: the record of an older close is pruned, so reading it
+# again would announce it again.
+EVENTS="$(gc events --type bead.closed \
+    --since "$(read_window "$LOOKBACK" "$(duration_to_seconds "$RETENTION")")" 2>/dev/null)" || exit 0
 
 BLOCKERS="$(printf '%s\n' "$EVENTS" \
-    | jq -r '.payload.bead.id // empty' 2>/dev/null | sort -u)" || BLOCKERS=""
+    | jq -r '.payload.bead.id // empty' 2>/dev/null)" || BLOCKERS=""
+# Written before the wait for the lock, which the order timeout can end.
+unfinished_write "$BLOCKERS"
+# The closes of the runs taken over are read from their files: they may have
+# left the lookback.
+BLOCKERS="$(printf '%s\n%s' "$BLOCKERS" "$LEFT_IDS" | sort -u)"
+
+# Another order may be sending from a waiting list: wait for it. Past the wait
+# nothing is written, and this run's unfinished file has it done later.
+work_lock "$PACK_STATE_DIR/work-nudge.lock" "$WORK_NUDGE_LOCK_WAIT" || {
+    echo "cascade-nudge-on-blocker-close: the work nudge lock is still held; leaving this run unfinished" >&2
+    exit 0
+}
 
 # Load dedup state (object mapping "<blocker>|<dependent>" -> ISO timestamp).
 load_state "$STATE_FILE"
@@ -124,6 +141,7 @@ if [ -z "$BLOCKERS" ] && [ "$PENDING" = "{}" ]; then
     # No close in the lookback, so there is no history to record: write the
     # empty object and act on the next close.
     [ -z "$STATE_DAMAGED" ] || save_state "$STATE_FILE"
+    unfinished_done
     exit 0
 fi
 
@@ -193,12 +211,17 @@ while IFS= read -r blocker; do
             msg="blocker $blocker closed — routed dependent $dep_id may be ready to claim"
         fi
         pending_add "$key" "$dep_id" "$dep_kind" "$target" "$msg"
+        # Saved at once: no later run reads this close once it leaves the
+        # lookback, so a run the order timeout kills must leave the pair behind.
+        save_pending
     done <<EOF
 $ROWS
 EOF
 done <<EOF
 $BLOCKERS
 EOF
+# Every pair of these closes is saved.
+unfinished_done
 
 [ "$PENDING" = "{}" ] || read_claimable || true
 if [ -n "$CLAIMABLE_ERROR" ]; then

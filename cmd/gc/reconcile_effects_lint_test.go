@@ -49,6 +49,7 @@ var effectBannedMethods = []string{
 	"MarkWaitReady", "MarkWaitReadyForRedelivery", "SetWaitNudgeID", "RetryClosedWait", "ReassignWaits",
 	"StopUnattendedSession", "StopForCleanup",
 	"SetContentHold", "ContentHoldItem", "ClearContentHold",
+	"RecordWorkNudge", "ReserveWorkNudge", "ReleaseWorkNudge", // unfenced writers of the work-notice stamps
 	"MintIncarnation", "ConfirmIncarnation", // the Manager's and legacy's mint: a v2 effect mints in its own CAS section
 	"NewStore", // session.NewStore: the raw session front door
 }

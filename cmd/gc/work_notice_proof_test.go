@@ -163,9 +163,14 @@ func TestJointNudge_ControllerNudgeInTheNoticesSecond(t *testing.T) {
 			if order == "before the notice" {
 				stale := j.sessionList()
 				j.tick()
+				// The order's times are whole seconds: in the same one, it takes
+				// the controller's delivery for its own notice's.
+				j.elapse(2*time.Second, seat)
 				j.fireListed(stale, a.announce(j, seat))
 			} else {
 				j.fire(seat, a.announce(j, seat))
+				// The queued notice holds the seat for the backoff.
+				j.elapse(pastCooldown, seat)
 				restore := j.hideQueue()
 				j.tick()
 				restore()
@@ -334,6 +339,38 @@ func TestJointNudge_WorkPausedWhileItsNoticeIsQueued(t *testing.T) {
 				t.Fatalf("typed %d times, want no further notice", n)
 			}
 		})
+	}
+}
+
+// While a routed bead is assigned to a seat, the rest of the pool is not told
+// of it; the pool is told once it is released.
+func TestJointNudge_AssignedPoolWorkIsNotAnnouncedToTheOtherSeats(t *testing.T) {
+	j := newJointNudgeCity(t, "local", "claude")
+	j.live = true
+	j.answer("live", "")
+	seat := j.seatWithActivity(0) // busy: the pair waits
+	pending := jointRouteOrder + "-pending.json"
+	a := j.create(routedWork("A"))
+	j.readyNow()
+	j.fire(seat, jointBeadEvent(t, events.BeadUpdated, a))
+	j.wantPending(pending, a.ID+"|worker", true)
+
+	held, released := "another-seat", ""
+	j.update(a.ID, beads.UpdateOpts{Assignee: &held})
+	j.readyNow()
+	j.active(seat, time.Hour)
+	j.elapse(5*time.Minute+5*time.Second, seat)
+	j.retry()
+	if n := j.typed(seat); n != 0 {
+		t.Fatalf("typed %d times for work assigned to another seat, want 0", n)
+	}
+
+	j.update(a.ID, beads.UpdateOpts{Assignee: &released})
+	j.readyNow()
+	j.elapse(5*time.Minute+5*time.Second, seat)
+	j.retry()
+	if n := j.typed(seat); n != 1 {
+		t.Fatalf("typed %d times, want the released work announced once", n)
 	}
 }
 

@@ -173,14 +173,14 @@ func stampLastWorkNudgeDeliveredAt(sessFront *session.Store, sessionID string, t
 	if sessFront == nil || sessionID == "" {
 		return
 	}
-	_ = sessFront.SetMarker(sessionID, session.MetadataLastWorkNudgeDeliveredAt, t.UTC().Format(time.RFC3339))
+	_ = sessFront.RecordWorkNudge(sessionID, t)
 }
 
 // stampDeliveredWorkNotices records a work nudge's delivery when items, just
-// delivered to the session, hold a work notice.
+// delivered to the session, hold a work notice or another queued `--work` line.
 func stampDeliveredWorkNotices(sessFront *session.Store, sessionID string, items []queuedNudge, t time.Time) {
 	for _, item := range items {
-		if nudgequeue.IsWorkNotice(item) {
+		if nudgequeue.IsWorkNotice(item) || item.TellsOfWork {
 			stampLastWorkNudgeDeliveredAt(sessFront, sessionID, t)
 			return
 		}

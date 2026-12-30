@@ -158,7 +158,10 @@ func warmBindClaimText(cfg *config.City, s beads.Bead) string {
 // delivers at the slot's boundary, and the marker records that it was proposed,
 // or given up on. A proposed notice is also recorded in warmBindNoticeTriggerKey
 // until it is withdrawn (withdrawWarmBindNotice).
-func deliverWarmBindClaimNudge(ctx context.Context, sp runtime.Provider, store beads.Store, cfg *config.City, session *beads.Bead, claimText string, probe warmClaimTriggerProbe) {
+//
+// A direct nudge goes through limit, when given one. A held one is not sent:
+// the marker is stamped all the same, and the claim backstop alone retries it.
+func deliverWarmBindClaimNudge(ctx context.Context, sp runtime.Provider, store beads.Store, cfg *config.City, session *beads.Bead, claimText string, probe warmClaimTriggerProbe, limit ...*workNoticeLimit) {
 	if sp == nil || store == nil || session == nil || probe == nil {
 		return
 	}
@@ -196,7 +199,21 @@ func deliverWarmBindClaimNudge(ctx context.Context, sp runtime.Provider, store b
 	case warmBindNoticeRetry:
 		return
 	case warmBindNoticeDirect:
-		if !nudgeWarmBindSlot(ctx, sp, name, triggerID, claimText) {
+		// The reminder is the claim backstop's first notice sent early, so
+		// the work notice limit treats it as that (boundTriggerSeats).
+		sessFront := sessionFrontDoor(store)
+		held := false
+		gate := func() (func(), bool) {
+			release, why := firstWorkNoticeLimit(limit).reserve(sessFront, workNoticeRequest{sessionID: session.ID, poolMax: boundTriggerSeats}, time.Now())
+			held = why != ""
+			return release, !held
+		}
+		switch {
+		case nudgeWarmBindSlot(ctx, sp, name, triggerID, claimText, gate):
+			workNudgeStamp(sessFront, time.Now())(session.ID)
+		case held:
+			result = warmBindNoticeHeld
+		default:
 			return
 		}
 	}
@@ -209,6 +226,8 @@ func deliverWarmBindClaimNudge(ctx context.Context, sp runtime.Provider, store b
 	switch result {
 	case warmBindNoticeProposed:
 		log.Printf("warm-bind claim nudge: queued a claim notice for %s to claim %s", name, triggerID)
+	case warmBindNoticeHeld:
+		log.Printf("warm-bind claim nudge: held the claim nudge for %s to claim %s; the claim backstop owns re-delivery", name, triggerID)
 	case warmBindNoticeSpent:
 		log.Printf("warm-bind claim nudge: gave up on the claim notice for %s to claim %s; the claim backstop owns re-delivery", name, triggerID)
 	default:
@@ -258,6 +277,9 @@ const (
 	// warmBindNoticeRetry: the notice failed, or another warm-bind notice is
 	// in flight; leave the marker unset so a later tick retries.
 	warmBindNoticeRetry
+	// warmBindNoticeHeld: the work notice limit held the direct nudge; stamp
+	// the marker, and the claim backstop owns re-delivery.
+	warmBindNoticeHeld
 )
 
 // warmBindNotice proposes the binding's claim nudge as a planner notice. The
@@ -348,7 +370,9 @@ func warmBindNoticeEpisode(i int) string {
 // nudgeWarmBindSlot types the claim nudge into the slot directly, after
 // waiting for its idle input prompt so it never injects mid-turn: a warm slot
 // with unclaimed work is normally already idle (the wait returns at once);
-// the bound only bites on a slot still finishing prior work. It reports
+// the bound only bites on a slot still finishing prior work. After that wait
+// it asks gate, when given one: ok false sends nothing, and release drops
+// gate's reservation when nothing was typed. It reports
 // whether the nudge was delivered (runtime.NudgeDelivered: a delivery whose
 // turn start went unobserved counts). On failure (a TUI race, a transient) the
 // marker stays unset so a later tick retries; the unclaimed gate keeps that
@@ -357,14 +381,22 @@ func warmBindNoticeEpisode(i int) string {
 // pending interaction (a permission prompt or a question, which the nudge
 // would answer) is skipped this tick before any wait: the prompt gives no
 // idle boundary, and a later tick nudges the slot once it is answered.
-func nudgeWarmBindSlot(ctx context.Context, sp runtime.Provider, name, triggerID, claimText string) bool {
+func nudgeWarmBindSlot(ctx context.Context, sp runtime.Provider, name, triggerID, claimText string, gate ...func() (release func(), ok bool)) bool {
 	if pendingInteractionBlocked(sp, name) {
 		return false
 	}
 	if waiter, ok := sp.(runtime.IdleWaitProvider); ok {
 		_ = waiter.WaitForIdle(ctx, name, warmBindNudgeIdleTimeout)
 	}
+	release := func() {}
+	if len(gate) > 0 {
+		var ok bool
+		if release, ok = gate[0](); !ok {
+			return false
+		}
+	}
 	if err := sp.Nudge(name, runtime.TextContent(claimText)); !runtime.NudgeDelivered(err) {
+		release()
 		log.Printf("warm-bind claim nudge: %s failed for trigger %s: %v", name, triggerID, err)
 		return false
 	}

@@ -276,6 +276,12 @@ func TestRenudgeStaleHumanGatesOrder(t *testing.T) {
 	assertCooldownExecOrder(t, "renudge-stale-human-gates.toml", "renudge-stale-human-gates.sh")
 }
 
+// TestRetryWorkNudgesOrder pins that the waiting work nudges are retried on a
+// cooldown, so a pair is not left until its next event.
+func TestRetryWorkNudgesOrder(t *testing.T) {
+	assertCooldownExecOrder(t, "retry-work-nudges.toml", "retry-work-nudges.sh")
+}
+
 // TestRenudgeStaleHumanGatesScriptContract guards the load-bearing behaviors of
 // the staleness re-nudge script. Like the creation-notify script its failures
 // are best-effort and swallowed at runtime, so the contract is pinned here:

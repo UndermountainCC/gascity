@@ -5004,8 +5004,11 @@ gc session nudge <id-or-alias> <message...> [flags]
 | `--hold-labels` | string |  | with --bead, comma-separated labels that hold the bead |
 | `--json` | bool |  | JSON output |
 | `--key` | string |  | idempotency key: while the op journal records this command (its [ops] content gate is auto or require, or [ops] authoritative lists message), rerunning with the same key reports the first run's outcome instead of acting again, except across a change to whether [ops] authoritative lists message, which refuses the rerun as a different request; ignored otherwise (default: a new key each run) |
+| `--pool-max-told` | int |  | with --work, hold the notice while this many other sessions of the target's pool are answering one (0: no pool limit) |
 | `--since` | int64 |  | with --bead, the epoch second the bead started waiting to be announced |
-| `--work` | bool |  | the message only announces waiting work: where it must be queued, at most one such notice waits per session, for at most 10m |
+| `--told-since` | int64 |  | with --work, hold the notice if a work notice reached the pool session at or after this epoch second and it has claimed nothing since (0: off) |
+| `--unless-claim` | string |  | with --work, hold the notice while the session's claimed bead is still this one (empty: while it has claimed none) |
+| `--work` | bool |  | the message only announces waiting work: it is not typed into a session sent one within the last 3m (exit 1); where it must be queued, at most one such notice waits per session, for at most 10m |
 
 ## gc session peek
 

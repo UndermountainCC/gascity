@@ -76,6 +76,8 @@ go_library(
         "assets/scripts/state_lib.sh",
         "assets/scripts/work_nudge.sh",
         "assets/scripts/work_hold.jq",
+        "assets/scripts/retry-work-nudges.sh",
+        "orders/retry-work-nudges.toml",
     ],
     importpath = "github.com/gastownhall/gascity/internal/bootstrap/packs/core",
     visibility = ["//:__subpackages__"],
@@ -99,6 +101,7 @@ go_test(
         "pack_prompt_bead_ids_test.go",
         "pack_scripts_unix_test.go",
         "testenv_import_test.go",
+        "work_nudge_retry_script_test.go",
     ],
     data = glob(
         ["**"],

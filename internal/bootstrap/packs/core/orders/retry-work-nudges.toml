@@ -1,0 +1,17 @@
+# retry-work-nudges sends the work notices that nudge-on-route and
+# cascade-nudge-on-blocker-close left waiting: a busy or just-nudged session, a
+# held notice, a pool with members still to tell. Those orders run only on an
+# event, so without this one a waiting notice may never be sent.
+#
+# With no waiting pair due it reads two files and exits, calling no gc command
+# and costing no agent turn. It tracks no bead work, so it skips the open-work
+# gates; its own lock serializes it with the event orders. One instance serves
+# the city: the waiting lists are one per pack, not per rig.
+[order]
+description = "Send work notices still waiting to be sent"
+scope = "city"
+trigger = "cooldown"
+interval = "1m"
+timeout = "120s"
+exec = "$PACK_DIR/assets/scripts/retry-work-nudges.sh"
+no_work_gate = true

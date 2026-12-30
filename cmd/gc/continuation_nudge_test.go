@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -701,12 +704,12 @@ func (s *continuationMetadataCountingStore) SetMetadataBatch(id string, kvs map[
 
 type continuationMetadataCallbackStore struct {
 	beads.Store
-	beforeMetadataWrite func()
+	beforeMetadataWrite func(kvs map[string]string)
 }
 
 func (s *continuationMetadataCallbackStore) SetMetadataBatch(id string, kvs map[string]string) error {
 	if s.beforeMetadataWrite != nil {
-		s.beforeMetadataWrite()
+		s.beforeMetadataWrite(kvs)
 	}
 	return s.Store.SetMetadataBatch(id, kvs)
 }
@@ -977,14 +980,13 @@ func TestNudgeStalledPoolContinuations_ReservesBeforeSuccessfulDelivery(t *testi
 	now := time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC)
 	seedContinuationMarker(t, backing, session, candidate, 0, now.Add(-idleClaimNudgeGrace-time.Second))
 	session = mustGetTestBead(t, backing, session.ID)
-	reservationObserved := 0
+	var writes []map[string]string
+	var nudgesBeforeWrite []int
 	store := &continuationMetadataCallbackStore{
 		Store: backing,
-		beforeMetadataWrite: func() {
-			reservationObserved++
-			if got := sp.CountCalls("Nudge", sessionName); got != 0 {
-				t.Fatalf("Nudge calls during reservation = %d, want 0", got)
-			}
+		beforeMetadataWrite: func(kvs map[string]string) {
+			writes = append(writes, maps.Clone(kvs))
+			nudgesBeforeWrite = append(nudgesBeforeWrite, sp.CountCalls("Nudge", sessionName))
 		},
 	}
 
@@ -998,8 +1000,28 @@ func TestNudgeStalledPoolContinuations_ReservesBeforeSuccessfulDelivery(t *testi
 		now,
 		&bytes.Buffer{},
 	)
-	if reservationObserved != 1 {
-		t.Fatalf("reservation callbacks = %d, want 1", reservationObserved)
+	if len(writes) != 2 {
+		t.Fatalf("batch writes = %d, want the reservation and the work-notice stamp: %v", len(writes), writes)
+	}
+	if got := nudgesBeforeWrite[0]; got != 0 {
+		t.Fatalf("Nudge calls during reservation = %d, want 0", got)
+	}
+	if got := writes[0][continuationClaimNudgeCountKey]; got != "1" {
+		t.Fatalf("attempt count in the first write = %q, want 1: %v", got, writes[0])
+	}
+	if got := nudgesBeforeWrite[1]; got != 1 {
+		t.Fatalf("Nudge calls before the work-notice stamp = %d, want 1", got)
+	}
+	stampKeys := []string{
+		sessionpkg.MetadataLastWorkNudgeClaim,
+		sessionpkg.MetadataLastWorkNudgeDeliveredAt,
+		sessionpkg.MetadataWorkNudgeReservedAt,
+	}
+	if got := slices.Sorted(maps.Keys(writes[1])); !slices.Equal(got, stampKeys) {
+		t.Fatalf("keys written after delivery = %v, want only %v", got, stampKeys)
+	}
+	if got, want := writes[1][sessionpkg.MetadataLastWorkNudgeDeliveredAt], now.Format(time.RFC3339); got != want {
+		t.Fatalf("work notice delivery stamp = %q, want %q", got, want)
 	}
 	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
 		t.Fatalf("Nudge calls after reservation = %d, want 1", got)
@@ -1835,5 +1857,91 @@ func TestNudgeStalledPoolContinuations_BusyHoldReadsTheLiveTurnAndIsBounded(t *t
 	got = tick(due.Add(idleClaimNudgeBackoff + time.Second))
 	if fake.CountCalls("Nudge", sessionName) != 2 || got.Metadata[continuationClaimNudgeHoldKey] != "" {
 		t.Fatalf("nudges %d hold %q, want the idle session nudged on its first due tick", fake.CountCalls("Nudge", sessionName), got.Metadata[continuationClaimNudgeHoldKey])
+	}
+}
+
+// Rule 1: the continuation backstop waits out the backoff after another
+// sender's work notice, and its own delivery is stamped as a work notice.
+func TestWorkNoticeHoldsTheContinuationBackstopAndIsStampedByIt(t *testing.T) {
+	const sessionName = "session-a"
+	sp := continuationRunningFake(t, sessionName)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	session := continuationPoolSession("session-bead-a", sessionName)
+	session.Metadata["last_work_nudge_delivered_at"] = base.Format(time.RFC3339)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{session}, nil)
+	candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", sessionName)}
+	var out bytes.Buffer
+	tick := func(at time.Time) {
+		nudgeStalledPoolContinuations(sp, continuationNudgeCfg(), store, []beads.Bead{mustGetTestBead(t, store, session.ID)}, candidates, false, at, &out)
+	}
+
+	tick(base)
+	tick(base.Add(idleClaimNudgeBackoff - time.Second))
+	if got := sp.CountCalls("Nudge", sessionName); got != 0 {
+		t.Fatalf("Nudge calls inside another sender's backoff = %d, want 0", got)
+	}
+	due := base.Add(idleClaimNudgeBackoff)
+	tick(due)
+	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
+		t.Fatalf("Nudge calls = %d, want 1 once the backoff is over", got)
+	}
+	got := mustGetTestBead(t, store, session.ID).Metadata
+	for _, key := range []string{"last_nudge_delivered_at", "last_work_nudge_delivered_at"} {
+		if got[key] != due.Format(time.RFC3339) {
+			t.Fatalf("%s = %q, want the delivery at %s", key, got[key], due.Format(time.RFC3339))
+		}
+	}
+}
+
+// Rule 2: a work notice another sender delivered is one of the continuation
+// backstop's three, unless the seat has claimed something since it.
+func TestWorkNoticeCountsAsAContinuationBackstopAttempt(t *testing.T) {
+	const half, minute = 30 * time.Second, time.Minute
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name          string
+		before, after []time.Duration
+		claimed       bool
+		nextStep      time.Duration
+		nudged        []string
+	}{
+		{name: "no other sender", nudged: []string{"1m30s", "4m30s", "7m30s"}},
+		{name: "another sender before the first look", before: []time.Duration{0}, nudged: []string{"3m0s", "6m0s"}},
+		{name: "another sender in the second of the first look", after: []time.Duration{0}, nudged: []string{"3m0s", "6m0s"}},
+		{name: "another sender ahead of a due retry", before: []time.Duration{4*minute + half}, nudged: []string{"1m30s", "7m30s"}},
+		{name: "claimed since", before: []time.Duration{0}, claimed: true, nudged: []string{"3m0s", "6m0s", "9m0s"}},
+		{name: "the next step starts its own run", before: []time.Duration{0}, nextStep: 7 * minute, nudged: []string{"3m0s", "6m0s", "9m0s", "12m0s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := continuationRunningFake(t, "session-a")
+			seat := continuationPoolSession("session-bead-a", "session-a")
+			store := beads.NewMemStoreFrom(0, []beads.Bead{seat}, nil)
+			candidates := []ContinuationClaimCandidate{validContinuationCandidate("step-a", "session-a")}
+			var out bytes.Buffer
+			tick := func(at time.Time) {
+				nudgeStalledPoolContinuations(sp, continuationNudgeCfg(), store, []beads.Bead{mustGetTestBead(t, store, seat.ID)}, candidates, false, at, &out)
+			}
+			before := otherSenderTellsAt(t, store, seat.ID, tc.before...)
+			if tc.claimed {
+				tell := before[0]
+				before[0] = func(at time.Time) {
+					tell(at)
+					if _, err := sessionpkg.NewStore(beads.SessionStore{Store: store}).SetCurrentClaim(seat.ID, "ga-other"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.nextStep > 0 {
+				before[tc.nextStep] = func(time.Time) {
+					candidates = []ContinuationClaimCandidate{validContinuationCandidate("step-b", "session-a")}
+				}
+			}
+
+			got := backstopRun(sp, base, 15*minute, before, otherSenderTellsAt(t, store, seat.ID, tc.after...), tick)
+
+			if !slices.Equal(got, tc.nudged) {
+				t.Fatalf("backstop nudged at %v, want %v", got, tc.nudged)
+			}
+		})
 	}
 }

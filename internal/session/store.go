@@ -646,6 +646,103 @@ func (s *Store) SetCurrentClaim(id, beadID string) (bool, error) {
 	return true, nil
 }
 
+// ReserveWorkNudge records that a work notice is about to be sent to the
+// session at t. The record holds other senders off until it lapses
+// (WorkNoticeRecent); RecordWorkNudge and ReleaseWorkNudge clear it.
+func (s *Store) ReserveWorkNudge(id string, t time.Time) error {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return err
+	}
+	return s.ApplyPatch(b.ID, MetadataPatch{MetadataWorkNudgeReservedAt: t.UTC().Format(time.RFC3339)})
+}
+
+// ReleaseWorkNudge drops a reservation whose notice was neither typed into the
+// session nor queued for it.
+func (s *Store) ReleaseWorkNudge(id string) error {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return err
+	}
+	return s.ApplyPatch(b.ID, MetadataPatch{MetadataWorkNudgeReservedAt: ""})
+}
+
+// RecordWorkNudge records that a notice of waiting work reached the session at
+// t, together with the claim the session held then.
+func (s *Store) RecordWorkNudge(id string, t time.Time) error {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return err
+	}
+	return s.ApplyPatch(b.ID, MetadataPatch{
+		MetadataLastWorkNudgeDeliveredAt: t.UTC().Format(time.RFC3339),
+		MetadataLastWorkNudgeClaim:       strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]),
+		MetadataWorkNudgeReservedAt:      "",
+	})
+}
+
+// WorkNoticeRecent reports whether a work notice was delivered to the session,
+// or reserved for it, less than within before now. No second notice may follow
+// so closely, whatever the session has done since.
+func WorkNoticeRecent(metadata map[string]string, now time.Time, within time.Duration) bool {
+	return stampedWithin(metadata[MetadataLastWorkNudgeDeliveredAt], now, within) ||
+		stampedWithin(metadata[MetadataWorkNudgeReservedAt], now, within)
+}
+
+// WorkNoticeAnswering reports whether the session counts as answering a work
+// notice at now: one delivered less than within ago that it has claimed
+// nothing since (WorkNoticeUnanswered), or one reserved for it less than
+// within ago and not yet delivered.
+func WorkNoticeAnswering(metadata map[string]string, now time.Time, within time.Duration) bool {
+	if WorkNoticeUnanswered(metadata, now, within) {
+		return true
+	}
+	// A delivery clears its reservation, so one that stands is undelivered.
+	return stampedWithin(metadata[MetadataWorkNudgeReservedAt], now, within)
+}
+
+// WorkNoticeSince reports whether a work notice reached the session at or after
+// since, to the second, and the session has claimed nothing since that notice.
+// It answers the recorded delivery time and the claim held then ("" for none),
+// and ok false otherwise. A reservation is not a delivery and does not count,
+// nor does a notice delivered before the session last woke: that conversation
+// is gone.
+func WorkNoticeSince(metadata map[string]string, since time.Time) (deliveredAt, claim string, ok bool) {
+	deliveredAt = strings.TrimSpace(metadata[MetadataLastWorkNudgeDeliveredAt])
+	at, err := time.Parse(time.RFC3339, deliveredAt)
+	if err != nil || at.Unix() < since.Unix() {
+		return "", "", false
+	}
+	woke, err := time.Parse(time.RFC3339, strings.TrimSpace(metadata["last_woke_at"]))
+	if err == nil && at.Before(woke) {
+		return "", "", false
+	}
+	claim = strings.TrimSpace(metadata[MetadataLastWorkNudgeClaim])
+	if strings.TrimSpace(metadata[beadmeta.CurrentClaimBeadIDMetadataKey]) != claim {
+		return "", "", false
+	}
+	return deliveredAt, claim, true
+}
+
+// stampedWithin reports whether raw is an RFC3339 time less than within before
+// now.
+func stampedWithin(raw string, now time.Time, within time.Duration) bool {
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	return err == nil && now.Sub(at) < within
+}
+
+// WorkNoticeUnanswered reports whether the last work notice recorded in a
+// session's metadata is less than within old at now and the session has claimed
+// nothing since it: the session is still answering that notice.
+func WorkNoticeUnanswered(metadata map[string]string, now time.Time, within time.Duration) bool {
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(metadata[MetadataLastWorkNudgeDeliveredAt]))
+	if err != nil || now.Sub(at) >= within {
+		return false
+	}
+	claim := strings.TrimSpace(metadata[beadmeta.CurrentClaimBeadIDMetadataKey])
+	return claim == "" || claim == strings.TrimSpace(metadata[MetadataLastWorkNudgeClaim])
+}
+
 // CurrentClaimBeadID returns the id of the work bead this session most recently
 // claimed through `gc hook --claim` ("" when unset). It is the read half of
 // SetCurrentClaim and the front door for `gc hook current`.

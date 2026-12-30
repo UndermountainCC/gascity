@@ -93,7 +93,10 @@ func (l *externalReadsLane) legacyBackstops(ctx context.Context, env externalRea
 	refs := make([]string, len(claim))
 	copy(refs, s.AssignedStoreRefs)
 	copy(refs[len(s.AssignedWork):], s.ReadyRoutedRefs)
-	nudgeStalledPoolClaims(env.SP, env.Cfg, sessStore, raw, claim, refs, now, poolClaimDrainOver(env.WorkLegs, l.requestExecutionStalled(env)), l.stderr)
+	limit := newWorkNoticeLimit(env.CityPath, env.Cfg, 0, l.stderr)
+	claimDrain := poolClaimDrainOver(env.WorkLegs, l.requestExecutionStalled(env))
+	claimDrain.limit = limit
+	nudgeStalledPoolClaims(env.SP, env.Cfg, sessStore, raw, claim, refs, now, claimDrain, l.stderr)
 	if ctx.Err() != nil {
 		return
 	}
@@ -102,7 +105,7 @@ func (l *externalReadsLane) legacyBackstops(ctx context.Context, env externalRea
 	if !partial {
 		candidates, partial = selectReadyContinuationClaimCandidates(env.CityName, s.AssignedWork, s.AssignedStores, s.AssignedStoreRefs, s.ReadyAssigned)
 	}
-	nudgeStalledPoolContinuations(env.SP, env.Cfg, sessStore, raw, candidates, partial, now, l.stderr)
+	nudgeStalledPoolContinuations(env.SP, env.Cfg, sessStore, raw, candidates, partial, now, l.stderr, limit)
 	if ctx.Err() != nil {
 		return
 	}

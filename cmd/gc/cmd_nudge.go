@@ -174,6 +174,18 @@ type nudgeTarget struct {
 	// workRef names the work a work notice announces, nil when the sender
 	// named none.
 	workRef *nudgequeue.WorkRef
+	// poolMaxTold is --pool-max-told: a work notice is held while this many
+	// other seats of the target's pool are answering one; 0 sets no limit.
+	poolMaxTold int
+	// unlessClaim is --unless-claim: a work notice is held while the seat's
+	// claimed bead is still this one; nil holds nothing.
+	unlessClaim *string
+	// toldSince is --told-since: a work notice is held when one reached the
+	// seat at or after this epoch second and it has claimed nothing since.
+	toldSince int64
+	// workClaim is the bead the seat of a work notice had claimed when it was
+	// sent, "" for none.
+	workClaim string
 	// fromClaim marks a target built from a contract ClaimTarget
 	// (fileClaimTarget): its queue keys are exactly claimKeys.
 	fromClaim bool
@@ -1501,10 +1513,28 @@ type sessionNudgeResult struct {
 // and a lane host can type into the session, the nudge is a conversation-lane
 // op instead (deliverSessionNudgeLane), which ops.content does not govern.
 func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, key string, jsonOutput bool, stdout, stderr io.Writer) int {
+	// Ahead of the conversation lane too, which is not paced: a sender that
+	// repeats until a seat claims must be held on every path.
+	if target.workNotice && store != nil &&
+		readWorkClaim(&target, cliSessionFrontDoor(store, target.cfg, target.cityPath), stderr) {
+		return writeHeldSessionNudge(target, sessionNudgeHeldNotice{Held: workNoticeHeldTold}, jsonOutput, stdout, stderr)
+	}
 	if handled, code := deliverSessionNudgeLane(target, store, sp, message, mode, key, jsonOutput, stdout, stderr); handled {
 		return code
 	}
+	// Asked before the op starts: a held notice is neither recorded nor sent.
+	release := func() {}
+	if target.workNotice && store != nil {
+		var notice sessionNudgeHeldNotice
+		release, notice = reserveSessionWorkNotice(target, cliSessionFrontDoor(store, target.cfg, target.cityPath), mode, stderr)
+		if notice.Held != "" {
+			return writeHeldSessionNudge(target, notice, jsonOutput, stdout, stderr)
+		}
+	}
 	op, start := startSessionNudgeOp(target, store, message, mode, key, jsonOutput, stdout, stderr)
+	if start != cliOpExecute {
+		release() // nothing is typed or queued by this run
+	}
 	switch start {
 	case cliOpRefused:
 		return 1
@@ -1513,6 +1543,12 @@ func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.
 	}
 	defer op.end()
 	res, err := deliverSessionNudgeLegacy(target, store, sp, message, mode, stderr)
+	// A refusal typed nothing. Any other failure may have, so its
+	// reservation stands until it lapses.
+	var refusal *cliMessageRefusal
+	if errors.As(err, &refusal) {
+		release()
+	}
 	op.finishMessage(res.queued, err)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
@@ -1677,6 +1713,9 @@ func deliverSessionNudgeLegacy(target nudgeTarget, store beads.Store, sp runtime
 	// reports a delivered-but-unobserved submit as plain delivery.
 	if result.Delivered && store != nil {
 		stampLastNudgeDeliveredAt(sessionFrontDoor(sessStore), target.sessionID, time.Now())
+		if target.workNotice {
+			stampLastWorkNudgeDeliveredAt(sessionFrontDoor(sessStore), target.sessionID, time.Now())
+		}
 	}
 	return sessionNudgeResult{}, nil
 }
@@ -1701,6 +1740,7 @@ func writeSessionNudgeResult(target nudgeTarget, mode nudgeDeliveryMode, jsonOut
 			Delivery:      string(mode),
 			Queued:        false,
 			Outcome:       "delivered",
+			WorkClaim:     target.workClaim,
 		}
 		result.OpID, result.Key, result.Replayed = op.jsonFields()
 		return writeCLIJSONLineOrExit(stdout, stderr, "gc session nudge", result)
@@ -2109,8 +2149,11 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 			return sessionNudgeResult{}, err
 		}
 		work = &notice
-	} else if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
-		return sessionNudgeResult{}, err
+	} else {
+		item.TellsOfWork = target.workNotice
+		if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+			return sessionNudgeResult{}, err
+		}
 	}
 	// The observe is a session-class read; route through the session store
 	// (identity today). The enqueue above stays on its own nudge store.
@@ -2143,6 +2186,7 @@ func writeQueuedSessionNudgeNote(target nudgeTarget, mode nudgeDeliveryMode, jso
 			Queued:        true,
 			Outcome:       "queued",
 			WorkNotice:    work,
+			WorkClaim:     target.workClaim,
 		}
 		result.OpID, result.Key, result.Replayed = op.jsonFields()
 		return writeCLIJSONLineOrExit(stdout, stderr, "gc session nudge", result)

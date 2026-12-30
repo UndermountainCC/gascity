@@ -65,6 +65,9 @@ type Item struct {
 	// Work is the work a work notice announces. It is nil for every other
 	// item, and for a work notice whose sender did not name a bead.
 	Work *WorkRef `json:"work,omitempty"`
+	// TellsOfWork marks a `--work` line queued as an ordinary nudge, so that
+	// its delivery records a work nudge as a work notice's does.
+	TellsOfWork bool `json:"tells_of_work,omitempty"`
 }
 
 // ShadowDebt is the terminal record an item's gc:nudge shadow bead owes: the

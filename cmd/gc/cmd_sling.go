@@ -1779,17 +1779,38 @@ func doSlingNudge(a *config.Agent, cityName, cityPath string, cfg *config.City,
 			// [beads.classes.sessions] relocation lands.
 			sessStore := cliSessionStore(rawStore, cfg, cityPath)
 			refs := resolvePoolSessionRefs(sessStore, cfg, a.Name, a.Dir, sp0, a, cityName, st, sp, stderr)
-			for _, ref := range refs {
-				running, err := workerSessionTargetRunningWithConfig(cityPath, sessStore, sp, cfg, ref.sessionName)
+			// The first running member that was not just sent a work notice,
+			// else the first running member.
+			var told map[string]bool
+			if len(refs) > 0 {
+				var bound *session.Store
+				if rawStore != nil {
+					bound = cliSessionFrontDoor(rawStore, cfg, cityPath)
+				}
+				seats, closeSeats := slingSeatFront(cfg, cityPath, bound)
+				told = workNoticeRecentSessions(seats, time.Now())
+				closeSeats()
+			}
+			var pick *poolSessionRef
+			for i := range refs {
+				running, err := workerSessionTargetRunningWithConfig(cityPath, sessStore, sp, cfg, refs[i].sessionName)
 				if err != nil || !running {
 					continue
 				}
-				member := resolvePoolNudgeMember(cfg, a, ref.qualifiedInstance)
-				target := buildSlingNudgeTarget(member, cityName, cityPath, cfg, sessStore, ref.sessionName)
-				deliverSlingNudge(target, sp, rawStore, city.store, cityPath, beadID, stdout, stderr)
-				return true
+				if pick == nil || !told[refs[i].sessionName] {
+					pick = &refs[i]
+				}
+				if !told[refs[i].sessionName] {
+					break
+				}
 			}
-			return false
+			if pick == nil {
+				return false
+			}
+			member := resolvePoolNudgeMember(cfg, a, pick.qualifiedInstance)
+			target := buildSlingNudgeTarget(member, cityName, cityPath, cfg, sessStore, pick.sessionName)
+			deliverSlingNudge(target, sp, rawStore, city.store, cityPath, beadID, stdout, stderr)
+			return true
 		}
 		if city.opened != nil && tryNudgeStore(city.opened) {
 			return
@@ -2017,6 +2038,10 @@ const slingNudgeText = "Work slung. Check your hook."
 // notice the lane refuses is warned of, and neither delivered nor queued; a
 // session with no row, or one no lane serves, takes the legacy path below,
 // over store.
+//
+// A running session that was sent a work notice within the backoff is not
+// typed to again: the notice is queued to be delivered once the backoff has
+// passed (slingNoticeCanWait).
 func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city beads.Store, cityPath, beadID string, stdout, stderr io.Writer) {
 	const msg = slingNudgeText
 	prod, err := routeCLILaneNotice(cliLaneNoticeRoute{
@@ -2054,7 +2079,25 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 	obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 	running := err == nil && obs.Running
 	now := time.Now()
+	var sessFront *session.Store
+	if store != nil {
+		sessFront = cliSessionFrontDoor(store, target.cfg, target.cityPath)
+	}
+	var seats *session.Store
+	var seatID string
+	release, notBefore := func() {}, time.Time{}
+	var held workNoticeHold
 	if running {
+		var closeSeats func()
+		seats, closeSeats = slingSeatFront(target.cfg, target.cityPath, sessFront)
+		defer closeSeats()
+		seatID = slingSeatID(seats, target)
+		if slingNoticeCanWait(target) {
+			limit := newWorkNoticeLimit(target.cityPath, target.cfg, workNoticeCommandLockWait, stderr)
+			release, notBefore, held = limit.reserveOrDefer(seats, seatID, now)
+		}
+	}
+	if running && notBefore.IsZero() {
 		handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 		// A session waiting on a pending interaction gets the nudge queued
 		// at once (nudgeHandleAwaitsInteraction), with no wait for idle.
@@ -2071,18 +2114,22 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 			delivered := nudgeErr == nil && result.Delivered
 			if delivered || nudgeErr != nil && runtime.NudgeDelivered(nudgeErr) {
 				telemetry.RecordNudge(context.Background(), target.agent.QualifiedName(), nil)
-				var sessFront *session.Store
-				if store != nil {
-					sessFront = cliSessionFrontDoor(store, target.cfg, target.cityPath)
-				}
 				stampLastNudgeDeliveredAt(sessFront, target.sessionID, time.Now())
+				stampLastWorkNudgeDeliveredAt(seats, seatID, time.Now())
 				fmt.Fprintf(stdout, "Nudged %s\n", target.agent.QualifiedName()) //nolint:errcheck // best-effort
 				return
 			}
 		}
 	}
 
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, beads.NudgesStore{}, newQueuedNudgeWithOptions(target.agent.QualifiedName(), msg, "sling", now, queuedNudgeOptionsFromTarget(target))); err != nil {
+	item := newQueuedNudgeWithOptions(target.agent.QualifiedName(), msg, "sling", now, queuedNudgeOptionsFromTarget(target))
+	item.TellsOfWork = true
+	if !notBefore.IsZero() {
+		item.DeliverAfter = notBefore.UTC()
+		fmt.Fprintf(stderr, "gc sling: work notice to %s deferred: %s\n", target.agent.QualifiedName(), held.reason()) //nolint:errcheck // best-effort
+	}
+	if err := enqueueQueuedNudgeWithStore(target.cityPath, beads.NudgesStore{}, item); err != nil {
+		release()
 		telemetry.RecordNudge(context.Background(), target.agent.QualifiedName(), err)
 		fmt.Fprintf(stderr, "warning: bead routed but nudge failed: %v\n", err) //nolint:errcheck // best-effort
 		return

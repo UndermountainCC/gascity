@@ -75,7 +75,17 @@ mkdir -p "$PACK_STATE_DIR"
 # Pull recent events. Best-effort: a read failure (API down) must not crash
 # the controller's order loop. One unfiltered read: `gc events --type` takes
 # a single exact type and both bead.created and bead.updated are needed.
-EVENTS="$(gc events --since "$WINDOW" 2>/dev/null)" || exit 0
+# The unfinished file stays until this run's pairs are saved: the seq mark has
+# not moved, so the run that takes it over reads the same events.
+unfinished_begin "$PACK_STATE_DIR/nudge-on-route-unfinished" "$(duration_to_seconds "$PENDING_RETENTION")"
+EVENTS="$(gc events --since "$(read_window "$WINDOW")" 2>/dev/null)" || exit 0
+
+# Another order may be sending from a waiting list: wait for it. Past the wait
+# nothing is written, and this run's unfinished file has it done later.
+work_lock "$PACK_STATE_DIR/work-nudge.lock" "$WORK_NUDGE_LOCK_WAIT" || {
+    echo "nudge-on-route: the work nudge lock is still held; leaving this run unfinished" >&2
+    exit 0
+}
 
 # Load dedup state (object mapping "<bead>|<routed_to>" -> ISO timestamp).
 load_state "$STATE_FILE"
@@ -83,6 +93,7 @@ load_pending "$PENDING_PATH"
 if [ -z "$EVENTS" ] && [ "$PENDING" = "{}" ]; then
     # Nothing in the window, so there is no history to record.
     [ -z "$STATE_DAMAGED" ] || save_state "$STATE_FILE"
+    unfinished_done
     exit 0
 fi
 
@@ -145,6 +156,7 @@ fi
 if [ -z "$PAIRS" ] && [ "$PENDING" = "{}" ]; then
     [ -z "$STATE_DAMAGED" ] || save_state "$STATE_FILE"
     advance_seq
+    unfinished_done
     exit 0
 fi
 
@@ -164,6 +176,7 @@ $PAIRS
 EOF
         save_pending
     fi
+    unfinished_done
     echo "nudge-on-route: $CLAIMABLE_ERROR; no routing was nudged (will retry next run)" >&2
     order_outcome_set skipped "$CLAIMABLE_ERROR"
     order_outcome_write
@@ -201,6 +214,7 @@ state_prune "$(duration_to_seconds "$RETENTION")"
 save_state "$STATE_FILE"
 save_pending
 advance_seq
+unfinished_done
 order_outcome_write
 
 if [ "$NUDGED" -gt 0 ]; then

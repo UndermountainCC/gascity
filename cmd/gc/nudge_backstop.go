@@ -243,6 +243,52 @@ type backstopDeliveryObserver interface {
 	undelivered(s beads.Bead, err error) (refund bool)
 }
 
+// backstopSendLimit is a backstopPredicate whose direct nudge is a work notice,
+// so the engine asks the work notice limit before it spends an attempt.
+type backstopSendLimit interface {
+	// reserveSend reserves s for attempt attempts+1 of a target whose last
+	// attempt, or first observation when attempts is 0, was at last. release
+	// drops the reservation when nothing was typed.
+	reserveSend(s beads.Bead, attempts int, last time.Time) (release func(), held workNoticeHold)
+}
+
+// backstopRunSharer is a backstopPredicate whose run shares its attempts with
+// the other work notice senders (countWorkNotice).
+type backstopRunSharer interface {
+	sharesRun() bool
+}
+
+// countWorkNotice counts a work notice another sender delivered to s as an
+// attempt of pred's run for target, which stands at attempts as of last, and
+// answers where the run then stands. At the first look at target it counts one
+// delivered within the backoff before; later, one delivered after the run's
+// last attempt, or since its first look. A notice the seat has claimed
+// something since spends no attempt, though the run waits a backoff from it.
+// One delivered to an earlier incarnation, before last_woke_at, counts for
+// nothing, and a reservation is no delivery.
+func countWorkNotice(pred backstopPredicate, store beads.Store, s *beads.Bead, target backstopTarget, first bool, attempts int, last, now time.Time, stdout io.Writer) (int, time.Time) {
+	if sharer, ok := pred.(backstopRunSharer); !ok || !sharer.sharesRun() {
+		return attempts, last
+	}
+	told := parseRFC3339OrZero(s.Metadata[session.MetadataLastWorkNudgeDeliveredAt])
+	if told.IsZero() || told.Before(parseRFC3339OrZero(s.Metadata["last_woke_at"])) ||
+		first && !session.WorkNoticeUnanswered(s.Metadata, now, idleClaimNudgeBackoff) {
+		return attempts, last
+	}
+	count := attempts
+	// Asked as of its delivery, only a claim made since answers a notice.
+	if session.WorkNoticeUnanswered(s.Metadata, told, idleClaimNudgeBackoff) {
+		count = min(attempts+1, idleClaimNudgeMaxAttempts)
+	}
+	// Times are to the second: before any attempt, a notice in the second of
+	// the first look came after it.
+	moved := first || told.After(last) || attempts == 0 && told.Equal(last) && count > attempts
+	if !moved || !pred.reserve(store, s, target, count, told, stdout) {
+		return attempts, last
+	}
+	return count, told
+}
+
 // runNudgeBackstop drives pred over sessionBeads: for each session it governs
 // that is running and has outstanding work, it paces re-delivery of pred's
 // nudge content through the shared grace → nudge → backoff → give-up engine,
@@ -316,9 +362,11 @@ func runNudgeBackstop(
 			clearBackstopHold(pred, store, s, stdout)
 			withdrawBackstopNotices(store, s, label, "the reminder's target changed", stdout)
 			pred.observe(store, s, target, now, stdout)
+			countWorkNotice(pred, store, s, target, true, 0, now, now, stdout)
 			continue
 		}
 
+		attempts, last = countWorkNotice(pred, store, s, target, false, attempts, last, now, stdout)
 		action := decideBackstopAction(attempts, last, now)
 		if action != backstopActionWait && backstopContentHeld(*s) {
 			observeBackstopHold(pred, store, s, backstopHoldContentHeld, stdout)
@@ -384,10 +432,18 @@ func runNudgeBackstop(
 				proposeBackstopNotice(lane, pred, store, s, target, attempts, last, content, now, stdout, label) {
 				continue
 			}
+			release := func() {}
+			if limited, ok := pred.(backstopSendLimit); ok {
+				var held workNoticeHold
+				if release, held = limited.reserveSend(*s, attempts, last); held != "" {
+					continue // no breadcrumb: it would be rewritten every tick
+				}
+			}
 			// Write ahead of the external delivery. If the process crashes
 			// after this point, an attempt may be consumed without delivery,
 			// but a crash or store failure can never replay an unbounded nudge.
 			if !pred.reserve(store, s, target, attempts+1, now, stdout) {
+				release()
 				continue
 			}
 			// A delivery whose turn start went unobserved
@@ -403,6 +459,7 @@ func runNudgeBackstop(
 					// it held, and the next tick that finds the session quiet
 					// tries again. A failed refund leaves the attempt spent,
 					// which is the write-ahead's ordinary failure mode.
+					release()
 					pred.reserve(store, s, target, attempts, last, stdout)
 					fmt.Fprintf(stdout, "%s: %s is busy; deferred the nudge for %s without spending an attempt\n", label, sessName, target.ID) //nolint:errcheck // best-effort
 					continue
@@ -412,12 +469,14 @@ func runNudgeBackstop(
 					// look above, and the runtime submitted nothing rather
 					// than answer it. Refunded as a busy deferral is, and
 					// held as the look holds an open dialog.
+					release()
 					pred.reserve(store, s, target, attempts, last, stdout)
 					observeBackstopHold(pred, store, s, backstopHoldPendingInteraction, stdout)
 					fmt.Fprintf(stdout, "%s: %s is waiting on a pending interaction; deferred the nudge for %s without spending an attempt\n", label, sessName, target.ID) //nolint:errcheck // best-effort
 					continue
 				}
 				if refund {
+					release()
 					pred.reserve(store, s, target, attempts, last, stdout)
 					fmt.Fprintf(stdout, "%s: %s refused the nudge for %s; deferred without spending an attempt: %v\n", label, sessName, target.ID, err) //nolint:errcheck // best-effort
 					continue

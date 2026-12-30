@@ -39,6 +39,13 @@ const (
 
 // orderFake is a fake gc whose answers are files, so a test can change them
 // between two runs of a script over one state dir.
+//
+// Its session nudge reads three files per member: claim-<member>, the bead that
+// seat has claimed, hold-<member>, why gc holds the notice, and told-<member>,
+// the work_notice gc answers to --told-since. As gc does, it
+// holds a notice sent --unless-claim the bead the seat still has claimed. Each
+// nudge it delivers is appended to delivered. With old-gc present it rejects
+// the flags an earlier gc does not know.
 type orderFake struct {
 	t        *testing.T
 	dir      string
@@ -67,8 +74,51 @@ send() {
     echo x >> "$D/sends"
     [ "$(wc -l < "$D/sends")" -ne 2 ] || kill -9 "$PPID"
 }
+nudge() {
+    member="$3"
+    if [ -f "$D/during-$member" ]; then
+        mv "$D/during-$member" "$D/ran-$member"
+        bash "$D/ran-$member" >>"$D/during.log" 2>&1
+    fi
+    if [ -e "$D/old-gc" ]; then
+        case "$*" in *--pool-max-told*|*--unless-claim*|*--told-since*) echo 'unknown flag' >&2; exit 1 ;; esac
+    fi
+    if [ -f "$D/told-$member" ]; then
+        case "$*" in *--told-since*)
+            printf '{"schema_version":"1","ok":false,"error":{"code":"work_notice_held","message":"held","exit_code":1},"work_notice":%s}\n' "$(cat "$D/told-$member")"
+            exit 1 ;;
+        esac
+    fi
+    claim=""
+    [ ! -f "$D/claim-$member" ] || claim="$(cat "$D/claim-$member")"
+    held=""
+    [ ! -f "$D/hold-$member" ] || held="$(cat "$D/hold-$member")"
+    prev=""
+    for arg in "$@"; do
+        [ "$prev" != "--unless-claim" ] || [ "$arg" != "$claim" ] || held=told
+        prev="$arg"
+    done
+    if [ -n "$held" ]; then
+        printf '{"schema_version":"1","ok":false,"error":{"code":"work_notice_held","message":"held","exit_code":1},"work_notice":{"held":"%s"}}\n' "$held"
+        exit 1
+    fi
+    echo "$member" >> "$D/delivered"
+    if [ -n "$claim" ]; then
+        printf '{"schema_version":"1","ok":true,"work_claim":"%s"}\n' "$claim"
+    else
+        answer notice ''
+    fi
+}
 case "$1" in
-events) answer events '' ;;
+events)
+    [ ! -e "$D/events.fail" ] || exit 1
+    answer events ''
+    # events-90m holds closes 90 minutes old, which only a --since that reaches
+    # them reads.
+    for since; do :; done
+    case "$since" in
+    *s) [ ! -f "$D/events-90m" ] || [ "${since%s}" -lt 5400 ] || cat "$D/events-90m" ;;
+    esac ;;
 rig) answer rigs '{"rigs":[]}' ;;
 ready)
     [ ! -e "$D/ready.fail" ] || exit 1
@@ -80,13 +130,19 @@ ready)
 session)
     case "$2" in
     list) [ ! -e "$D/sessions.fail" ] || exit 1; answer sessions '{"sessions":[]}' ;;
-    nudge) send; answer notice '' ;;
+    nudge) send; nudge "$@" ;;
     esac ;;
 nudge) answer notice-status '{}' ;;
 mail) send ;;
 bd)
     case "$2" in
-    dep) case "$*" in *direction=down*) answer down '[]' ;; *) answer up '[]' ;; esac ;;
+    dep)
+        case "$*" in
+        *direction=down*) answer down '[]' ;;
+        *)
+            [ ! -e "$D/kill-at-$4" ] || kill -9 "$(cut -d' ' -f1 "$GC_PACK_STATE_DIR/work-nudge.lock/owner")"
+            if [ -f "$D/up-$4" ]; then cat "$D/up-$4"; else answer up '[]'; fi ;;
+        esac ;;
     show) [ -f "$D/show-$3" ] || exit 1; cat "$D/show-$3" ;;
     gate) answer gates '[]' ;;
     esac ;;
@@ -126,6 +182,7 @@ func (f *orderFake) tryRun(script string, extraEnv ...string) (string, error) {
 		"GC_WORK_NUDGE_COOLDOWN":              {},
 		"GC_WORK_NUDGE_PENDING_MAX":           {},
 		"GC_WORK_NUDGE_STATUS_CHECKS":         {},
+		"GC_WORK_NUDGE_LOCK_WAIT":             {},
 		"GC_CASCADE_NUDGE_PENDING_RETENTION":  {},
 		"GC_NUDGE_ON_ROUTE_PENDING_RETENTION": {},
 		"SPAWN_STORM_THRESHOLD":               {},
@@ -431,17 +488,17 @@ func TestWorkNudgesWaitForAReadableReadyList(t *testing.T) {
 
 // An unreadable ready list proves no dependent claimable. The cascade sends
 // nothing and records nothing for the pair, leaves a damaged state file as it
-// found it, and still writes a healthy one back.
+// found it, and still writes a healthy one back. The pair waits, and the next
+// run that can read the list sends it once, damaged state file or not.
 func TestCascadeNudgeWaitsForAReadableReadyList(t *testing.T) {
 	const earlier = "ga-old|ga-done"
 	healthy := `{"` + earlier + `":"` + time.Now().UTC().Format(time.RFC3339) + `"}`
 	for name, tc := range map[string]struct {
-		state    string
-		damaged  bool
-		restored int
+		state   string
+		damaged bool
 	}{
-		"damaged state": {state: "\n", damaged: true, restored: 0},
-		"healthy state": {state: healthy, restored: 1},
+		"damaged state": {state: "\n", damaged: true},
+		"healthy state": {state: healthy},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newOrderFake(t)
@@ -473,8 +530,11 @@ func TestCascadeNudgeWaitsForAReadableReadyList(t *testing.T) {
 			}
 			f.answer("ready", readyList("ga-dep"))
 			f.run(cascadeNudgeScriptPath)
-			f.wantNudges(tc.restored)
+			f.wantNudges(1)
 			f.wantRecorded(cascadeStateFile, "ga-blk|ga-dep", true)
+
+			f.run(cascadeNudgeScriptPath)
+			f.wantNudges(1)
 		})
 	}
 }
@@ -503,12 +563,26 @@ func TestWorkNudgesPickIdlePoolMembers(t *testing.T) {
 			f := newOrderFake(t)
 			sc.arrange(f)
 			f.answer("ready", readyList("ga-dep"))
-			f.answer("sessions", `{"sessions":[`+busy+`,`+recent+`,`+idle+`]}`)
+			f.answer("sessions", `{"sessions":[`+busy+`,`+idle+`]}`)
 			f.run(sc.script)
 			f.wantNudges(1)
 			if got := f.calls("gc session nudge pool-idle "); len(got) != 1 {
 				t.Fatalf("the idle member must be the one nudged: %v", f.calls("gc session nudge "))
 			}
+			f.wantRecorded(sc.stateFile, sc.key, true)
+		})
+		t.Run(name+" member nudged a moment ago", func(t *testing.T) {
+			f := newOrderFake(t)
+			sc.arrange(f)
+			f.answer("ready", readyList("ga-dep"))
+			f.answer("sessions", `{"sessions":[`+recent+`,`+idle+`]}`)
+			f.run(sc.script)
+			f.wantDelivered("pool-idle")
+			f.notRecorded(sc.stateFile, sc.key)
+
+			f.answer("sessions", `{"sessions":[`+sessionRow("pool-recent", time.Hour, 4*time.Minute)+`,`+idle+`]}`)
+			f.run(sc.script)
+			f.wantDelivered("pool-idle", "pool-recent")
 			f.wantRecorded(sc.stateFile, sc.key, true)
 		})
 		t.Run(name+" no idle member", func(t *testing.T) {
@@ -678,4 +752,86 @@ func TestOrphanSweepRejectsEmptyFederatedRead(t *testing.T) {
 	if runShellFunction(t, "assets/scripts/orphan-sweep.sh", "read_federated_claims", "", setup, out) == 0 {
 		t.Fatal("read_federated_claims accepted an empty answer")
 	}
+}
+
+// TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn: a pair takes a notice
+// gc says reached a pool seat since the work was seen as its own. It sends again
+// when the bead the seat held then closed only afterwards or cannot be read.
+// While that bead is still open the seat is marked as holding it, and is told
+// once it closes.
+func TestWorkNudgesTakeANoticeSinceTheWorkWasSeenAsTheirOwn(t *testing.T) {
+	const closedAfter = `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T15:00:01Z"}]`
+	for name, tc := range map[string]struct {
+		claim, show string
+		sent        bool // a second send, without --told-since
+		holding     bool // the seat is told once the bead it holds closes
+	}{
+		"free seat":             {},
+		"bead closed before it": {claim: "ga-u", show: `[{"id":"ga-u","status":"closed","closed_at":"2026-01-02T14:59:59Z"}]`},
+		"bead still open":       {claim: "ga-u", show: `[{"id":"ga-u","status":"in_progress"}]`, holding: true},
+		"bead closed after it":  {claim: "ga-u", show: closedAfter, sent: true},
+		"bead unreadable":       {claim: "ga-u", sent: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newOrderFake(t)
+			f.answer("events", routeEvent(1, "ga-dep", "gascity/pool"))
+			f.answer("ready", readyList("ga-dep"))
+			f.answer("sessions", `{"sessions":[`+sessionRow("pool-idle", time.Hour, time.Hour)+`]}`)
+			f.answer("told-pool-idle", fmt.Sprintf(`{"held":"told","delivered_at":"2026-01-02T15:00:00Z","claim":%q}`, tc.claim))
+			if tc.show != "" {
+				f.answer("show-ga-u", tc.show)
+			}
+			f.run(nudgeOnRouteScriptPath)
+			calls := f.calls("gc session nudge ")
+			want := 1
+			if tc.sent {
+				want = 2
+			}
+			f.wantNudges(want)
+			if !strings.Contains(calls[0], "--told-since ") {
+				t.Fatalf("the first send does not ask who was told: %q", calls[0])
+			}
+			if tc.sent {
+				if strings.Contains(calls[1], "--told-since") {
+					t.Fatalf("the second send asks again: %q", calls[1])
+				}
+				f.wantDelivered("pool-idle")
+			} else {
+				f.wantDelivered()
+			}
+			f.wantRecorded(routeStateFile, "ga-dep|gascity/pool", true)
+			if !tc.holding {
+				return
+			}
+			pair, _ := f.state(routePendingFile)["ga-dep|gascity/pool"].(map[string]any)
+			told, _ := pair["told"].(map[string]any)
+			member, _ := told["pool-idle"].(map[string]any)
+			if member["holding"] != true {
+				t.Fatalf("the seat is not marked as holding its bead: %v", pair)
+			}
+			f.answer("events", "")
+			f.answer("show-ga-u", closedAfter)
+			f.retry()
+			f.wantDelivered("pool-idle")
+		})
+	}
+}
+
+// A target that is one session is sent again at once when gc says it was told
+// while it held a bead that is still open.
+func TestWorkNudgesResendToOneSessionThatHoldsAnOpenBead(t *testing.T) {
+	f := newOrderFake(t)
+	f.answer("events", routeEvent(1, "ga-dep", "worker-1"))
+	f.answer("ready", readyList("ga-dep"))
+	f.answer("sessions", sessions(session("worker-1", "worker", time.Hour, time.Hour)))
+	f.answer("told-worker-1", `{"held":"told","delivered_at":"2026-01-02T15:00:00Z","claim":"ga-u"}`)
+	f.answer("show-ga-u", `[{"id":"ga-u","status":"in_progress"}]`)
+	f.run(nudgeOnRouteScriptPath)
+	f.wantNudges(2)
+	calls := f.calls("gc session nudge ")
+	if !strings.Contains(calls[0], "--told-since ") || strings.Contains(calls[1], "--told-since") {
+		t.Fatalf("want one send that asks who was told, then one that does not: %q", calls)
+	}
+	f.wantDelivered("worker-1")
+	f.wantRecorded(routeStateFile, "ga-dep|worker-1", true)
 }

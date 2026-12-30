@@ -14,6 +14,7 @@
     "op_id": { "type": "string", "minLength": 1 },
     "key": { "type": "string", "minLength": 1 },
     "replayed": { "type": "boolean" },
+    "work_claim": { "type": "string" },
     "work_notice": {
       "type": "object",
       "required": ["id", "added", "expires_at"],

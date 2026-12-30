@@ -288,6 +288,7 @@ go_test(
         "wedge_repro_test.go",
         "work_cells_resident_test.go",
         "work_cells_test.go",
+        "work_notice_test.go",
         "worker_dir_test.go",
     ],
     data = glob(
