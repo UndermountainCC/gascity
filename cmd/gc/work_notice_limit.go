@@ -201,7 +201,7 @@ func (l *workNoticeLimit) releaser(sessFront *sessionpkg.Store, sessionID string
 // one waits, so that they arrive as one. release undoes the reservation when
 // the notice was neither typed nor queued.
 func (l *workNoticeLimit) reserveOrDefer(sessFront *sessionpkg.Store, sessionID string, now time.Time) (release func(), notBefore time.Time, held workNoticeHold) {
-	release, held := l.reserve(sessFront, workNoticeRequest{sessionID: sessionID}, now)
+	release, held = l.reserve(sessFront, workNoticeRequest{sessionID: sessionID}, now)
 	if held == "" {
 		return release, time.Time{}, ""
 	}
