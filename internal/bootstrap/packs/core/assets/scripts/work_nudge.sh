@@ -817,16 +817,21 @@ next_check() {
 # pending_mark_open, after read_claimable, notes on each waiting pair whose
 # bead is claimable the second it was first seen so (open). A bead that is not
 # loses that, and with a route what was told of it, so it is announced again
-# once it is.
+# once it is. A routed bead someone is assigned loses the time too: a notice
+# sent meanwhile says nothing of it.
 pending_mark_open() {
-    local bead claimable=""
+    local bead claimable="" assigned
+    assigned="$(awk -F'\t' '$4 != "-" { print $1 }' <<<"$READY_ROWS")"
     while IFS= read -r bead; do
         [ -n "$bead" ] || continue
         ! is_claimable "$bead" || claimable="$claimable$bead"$'\n'
     done <<<"$(printf '%s' "$PENDING" | jq -r '.[].bead')"
-    pending_edit --arg ids "$claimable" '($ids | split("\n")) as $claimable
+    pending_edit --arg ids "$claimable" --arg held "$assigned" '($ids | split("\n")) as $claimable
+        | ($held | split("\n")) as $held
         | with_entries((.value.bead as $b | $claimable | index($b)) as $at
-            | if $at != null then .value.open //= (now | floor)
+            | (.value.bead as $b | $held | index($b)) as $has
+            | if .value.kind == "route" and $has != null then .value |= del(.open)
+              elif $at != null then .value.open //= (now | floor)
               elif .value.kind == "route" then .value |= del(.told, .open)
               else .value |= del(.open) end)'
 }
@@ -970,7 +975,8 @@ pending_process() {
         fi
         sent=""
         if [ -n "$pool" ] && [ "$SETTLED" != "sent" ]; then
-            [ "$SETTLED" != "send" ] || nudge_pool "$key" "$target" "$message"
+            # The pool is told of no bead someone is assigned.
+            [ "$SETTLED" != "send" ] || [ "$PAIR_ASSIGNEE" != "-" ] || nudge_pool "$key" "$target" "$message"
             if [ "$SETTLED" = "send" ] && [ -z "$PAIR_HELD" ] && [ "$NOTICES" = "{}" ] &&
                 pending_was_told "$key" && ! pending_announced "$key"; then
                 state_mark "$key" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

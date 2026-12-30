@@ -342,6 +342,38 @@ func TestJointNudge_WorkPausedWhileItsNoticeIsQueued(t *testing.T) {
 	}
 }
 
+// While a routed bead is assigned to a seat, the rest of the pool is not told
+// of it; the pool is told once it is released.
+func TestJointNudge_AssignedPoolWorkIsNotAnnouncedToTheOtherSeats(t *testing.T) {
+	j := newJointNudgeCity(t, "local", "claude")
+	j.live = true
+	j.answer("live", "")
+	seat := j.seatWithActivity(0) // busy: the pair waits
+	pending := jointRouteOrder + "-pending.json"
+	a := j.create(routedWork("A"))
+	j.readyNow()
+	j.fire(seat, jointBeadEvent(t, events.BeadUpdated, a))
+	j.wantPending(pending, a.ID+"|worker", true)
+
+	held, released := "another-seat", ""
+	j.update(a.ID, beads.UpdateOpts{Assignee: &held})
+	j.readyNow()
+	j.active(seat, time.Hour)
+	j.elapse(5*time.Minute+5*time.Second, seat)
+	j.retry()
+	if n := j.typed(seat); n != 0 {
+		t.Fatalf("typed %d times for work assigned to another seat, want 0", n)
+	}
+
+	j.update(a.ID, beads.UpdateOpts{Assignee: &released})
+	j.readyNow()
+	j.elapse(5*time.Minute+5*time.Second, seat)
+	j.retry()
+	if n := j.typed(seat); n != 1 {
+		t.Fatalf("typed %d times, want the released work announced once", n)
+	}
+}
+
 // Work that arrives seconds after the seat asked and got nothing, while it
 // still reads as active, reaches it once: no notice then, exactly one when it
 // is idle and past the grace, whichever path goes first.
