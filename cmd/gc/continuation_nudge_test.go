@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -703,12 +704,12 @@ func (s *continuationMetadataCountingStore) SetMetadataBatch(id string, kvs map[
 
 type continuationMetadataCallbackStore struct {
 	beads.Store
-	beforeMetadataWrite func()
+	beforeMetadataWrite func(kvs map[string]string)
 }
 
 func (s *continuationMetadataCallbackStore) SetMetadataBatch(id string, kvs map[string]string) error {
 	if s.beforeMetadataWrite != nil {
-		s.beforeMetadataWrite()
+		s.beforeMetadataWrite(kvs)
 	}
 	return s.Store.SetMetadataBatch(id, kvs)
 }
@@ -979,14 +980,13 @@ func TestNudgeStalledPoolContinuations_ReservesBeforeSuccessfulDelivery(t *testi
 	now := time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC)
 	seedContinuationMarker(t, backing, session, candidate, 0, now.Add(-idleClaimNudgeGrace-time.Second))
 	session = mustGetTestBead(t, backing, session.ID)
-	reservationObserved := 0
+	var writes []map[string]string
+	var nudgesBeforeWrite []int
 	store := &continuationMetadataCallbackStore{
 		Store: backing,
-		beforeMetadataWrite: func() {
-			reservationObserved++
-			if got := sp.CountCalls("Nudge", sessionName); got != 0 {
-				t.Fatalf("Nudge calls during reservation = %d, want 0", got)
-			}
+		beforeMetadataWrite: func(kvs map[string]string) {
+			writes = append(writes, maps.Clone(kvs))
+			nudgesBeforeWrite = append(nudgesBeforeWrite, sp.CountCalls("Nudge", sessionName))
 		},
 	}
 
@@ -1000,8 +1000,28 @@ func TestNudgeStalledPoolContinuations_ReservesBeforeSuccessfulDelivery(t *testi
 		now,
 		&bytes.Buffer{},
 	)
-	if reservationObserved != 1 {
-		t.Fatalf("reservation callbacks = %d, want 1", reservationObserved)
+	if len(writes) != 2 {
+		t.Fatalf("batch writes = %d, want the reservation and the work-notice stamp: %v", len(writes), writes)
+	}
+	if got := nudgesBeforeWrite[0]; got != 0 {
+		t.Fatalf("Nudge calls during reservation = %d, want 0", got)
+	}
+	if got := writes[0][continuationClaimNudgeCountKey]; got != "1" {
+		t.Fatalf("attempt count in the first write = %q, want 1: %v", got, writes[0])
+	}
+	if got := nudgesBeforeWrite[1]; got != 1 {
+		t.Fatalf("Nudge calls before the work-notice stamp = %d, want 1", got)
+	}
+	stampKeys := []string{
+		sessionpkg.MetadataLastWorkNudgeClaim,
+		sessionpkg.MetadataLastWorkNudgeDeliveredAt,
+		sessionpkg.MetadataWorkNudgeReservedAt,
+	}
+	if got := slices.Sorted(maps.Keys(writes[1])); !slices.Equal(got, stampKeys) {
+		t.Fatalf("keys written after delivery = %v, want only %v", got, stampKeys)
+	}
+	if got, want := writes[1][sessionpkg.MetadataLastWorkNudgeDeliveredAt], now.Format(time.RFC3339); got != want {
+		t.Fatalf("work notice delivery stamp = %q, want %q", got, want)
 	}
 	if got := sp.CountCalls("Nudge", sessionName); got != 1 {
 		t.Fatalf("Nudge calls after reservation = %d, want 1", got)
