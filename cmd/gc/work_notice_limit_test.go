@@ -246,6 +246,9 @@ func wantDeferredSlingNotices(t *testing.T, c *unnamedDemandCity, seat beads.Bea
 // Of a pool, a sling types into a member that was not just sent a work notice.
 func TestDoSlingNudgePicksASeatWithNoRecentWorkNotice(t *testing.T) {
 	c, seats := newWorkNoticeCity(t)
+	// A sling types into an idle seat only when it can tell the seat runs claude.
+	c.cfg.Agents[0].StartCommand, c.cfg.Agents[0].Provider = "", "claude"
+	c.cfg.Providers = builtinProviderAliasesForTest("claude")
 	if err := sessionFrontDoor(c.store).RecordWorkNudge(seats[0].ID, time.Now().Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}

@@ -163,9 +163,14 @@ func TestJointNudge_ControllerNudgeInTheNoticesSecond(t *testing.T) {
 			if order == "before the notice" {
 				stale := j.sessionList()
 				j.tick()
+				// The order's times are whole seconds: in the same one, it takes
+				// the controller's delivery for its own notice's.
+				j.elapse(2*time.Second, seat)
 				j.fireListed(stale, a.announce(j, seat))
 			} else {
 				j.fire(seat, a.announce(j, seat))
+				// The queued notice holds the seat for the backoff.
+				j.elapse(pastCooldown, seat)
 				restore := j.hideQueue()
 				j.tick()
 				restore()

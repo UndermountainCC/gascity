@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -104,6 +105,7 @@ type jointNudgeCity struct {
 	fired      int       // order script runs
 	replayed   int       // script nudges replayed through gc session nudge
 	live       bool      // the stub's nudge commands run the real ones
+	baseDir    string    // absolute path of the base commit's order scripts
 }
 
 // newJointNudgeCity builds a file-store city with one pool agent "worker" on a
@@ -112,7 +114,12 @@ type jointNudgeCity struct {
 // orders. The third, retry-work-nudges, runs only when a test calls retry.
 func newJointNudgeCity(t *testing.T, route, provider string) *jointNudgeCity {
 	t.Helper()
+	// Both resolve before clearGCEnv leaves the package directory.
 	packDir, err := filepath.Abs("../../internal/bootstrap/packs/core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseDir, err := filepath.Abs(filepath.Join("testdata", "work-nudge-cb7526c4e"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +174,7 @@ max_active_sessions = 5
 	j := &jointNudgeCity{
 		unnamedDemandCity: &unnamedDemandCity{t: t, cityPath: h.cityPath, countFile: countFile, cfg: cfg, store: store, sp: sp},
 		route:             route,
+		baseDir:           baseDir,
 		answers:           t.TempDir(),
 		eventLog:          events.NewFake(),
 		now:               time.Now(),
@@ -1019,6 +1027,8 @@ func TestJointNudge_UndeliveredQueuedNoticeIsAnnouncedAgain(t *testing.T) {
 			j.wantQueued(1)
 			die(j, seat)
 
+			// A queued notice holds the seat for the backoff, dead or not.
+			j.elapse(pastCooldown, seat)
 			j.tick()
 			if n := j.typed(seat); n != 1 {
 				t.Fatalf("controller typed %d times after the queued notice died, want 1", n)
@@ -1370,6 +1380,8 @@ func TestJointNudge_ControllerDeliveryWithdrawsQueuedNotice(t *testing.T) {
 			arrange: func(j *jointNudgeCity, seat beads.Bead, a jointAnnouncement) {
 				j.fire(seat, a.announce(j, seat))
 				j.wantQueued(1)
+				// The queued notice holds the seat for the backoff.
+				j.elapse(pastCooldown, seat)
 				restore := j.hideQueue()
 				j.tick()
 				restore()
@@ -1479,9 +1491,11 @@ func newJointClock(t *testing.T, seats int) *jointClock {
 }
 
 // note dates at clock time at every session time, and every waiting pair's
-// .open, written since the last note.
+// .open, written since the last note. A time copied from another of the seat's
+// stamps, as the controller's marker copies a delivery, is as old as that one.
 func (c *jointClock) note(at time.Duration) {
 	c.j.t.Helper()
+	before := maps.Clone(c.stamps)
 	for _, seat := range c.seats {
 		meta := c.j.seat(seat).Metadata
 		for _, key := range jointStampKeys {
@@ -1490,7 +1504,13 @@ func (c *jointClock) note(at time.Duration) {
 			case value == "":
 				delete(c.stamps, id)
 			case value != c.stamps[id].value:
-				c.stamps[id] = jointStamp{value: value, at: at}
+				written := at
+				for _, other := range jointStampKeys {
+					if old, ok := before[seat.ID+" "+other]; ok && old.value == value {
+						written = old.at
+					}
+				}
+				c.stamps[id] = jointStamp{value: value, at: written}
 			}
 		}
 	}
@@ -1987,7 +2007,8 @@ func TestJointNudge_AssignedWorkAfterANoticeForOtherWork(t *testing.T) {
 			j.active(seat, time.Hour)
 			j.otherWorkNotice(seat)
 
-			j.elapse(3*time.Minute+5*time.Second, seat)
+			// The seat was busy, so the retry order looks again in 5 minutes.
+			j.elapse(5*time.Minute+5*time.Second, seat)
 			j.retry()
 			if n := j.typed(seat); n != tc.want {
 				t.Fatalf("typed %d notices, want %d", n, tc.want)
@@ -2097,7 +2118,7 @@ func TestJointNudge_HeldWorkIsAnnouncedAfterANoticeForOtherWork(t *testing.T) {
 func (j *jointNudgeCity) useBaseRouteScripts() {
 	j.t.Helper()
 	dir := j.t.TempDir()
-	paths, err := filepath.Glob(filepath.Join("testdata", "work-nudge-cb7526c4e", "*.txt"))
+	paths, err := filepath.Glob(filepath.Join(j.baseDir, "*.txt"))
 	if err != nil || len(paths) == 0 {
 		j.t.Fatalf("base scripts: %q %v", paths, err)
 	}
